@@ -1,0 +1,28 @@
+[package]
+name = "kimojio-ntex"
+version = "0.19.1"
+edition = "2024"
+rust-version = "1.97"
+description = "Kimojio network reactor for ntex"
+license = "MIT"
+repository = "https://github.com/Azure/kimojio-rs"
+readme = "README.md"
+
+[target.'cfg(target_os = "linux")'.dependencies]
+kimojio = { path = "../kimojio", version = "0.19.1", default-features = false }
+libc = "0.2"
+log = "0.4"
+ntex-bytes = "1.16.3"
+ntex-io = "4.10.0"
+ntex-io-uring = { version = "1.2.0", features = ["direct-syscall"] }
+ntex-net = "4.14.0"
+ntex-rt = "4.11.0"
+ntex-service = "5.10.1"
+ntex-util = "4.12.0"
+rustix = { version = "1", features = ["event", "io_uring"] }
+scoped-tls = "1"
+socket2 = { version = "0.6", features = ["all"] }
+
+[target.'cfg(target_os = "linux")'.dev-dependencies]
+ntex = "4.12.0"
+oneshot = { version = "0.2.1", features = ["async"] }

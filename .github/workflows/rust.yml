@@ -53,6 +53,13 @@ jobs:
 
     - name: Check features
       run: cargo +${{ matrix.rust }} clippy --locked --all-targets --all-features -- -D warnings
+
+    - name: Check the ntex adapter
+      if: matrix.rust == env.DEFAULT_RUST_VERSION
+      run: |
+        cargo fmt --manifest-path kimojio-ntex/Cargo.toml -- --check
+        cargo clippy --locked --manifest-path kimojio-ntex/Cargo.toml --all-targets -- -D warnings
+        cargo test --locked --manifest-path kimojio-ntex/Cargo.toml
     
   coverage:
     if: github.repository == 'Azure/kimojio-rs'

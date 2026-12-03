@@ -313,10 +313,36 @@ impl TraceBuffer {
     }
 }
 
-pub struct Ring(IoUring);
+pub struct Ring {
+    ring: IoUring,
+    defer_taskrun: bool,
+}
 
 impl Ring {
+    /// Creates a ring with deferred task execution for non-IOPOLL operations.
+    ///
+    /// Linux 6.1 and later support the optimized setup. Older kernels use the
+    /// existing setup, including the optional `setup_single_issuer` requirement.
     pub fn new(iopoll: bool) -> Self {
+        if !iopoll {
+            let result = rustix_uring::IoUring::builder()
+                .setup_single_issuer()
+                .setup_coop_taskrun()
+                .setup_defer_taskrun()
+                .setup_taskrun_flag()
+                .build(IO_URING_SUBMISSION_ENTRIES as u32);
+            match result {
+                Ok(ring) => {
+                    return Self {
+                        ring,
+                        defer_taskrun: true,
+                    };
+                }
+                // Older kernels reject unknown setup flags.
+                Err(rustix_uring::Errno::INVAL) => (),
+                Err(error) => panic!("Error creating IO ring: {error:?}"),
+            }
+        }
         let mut ring_builder = rustix_uring::IoUring::builder();
         if cfg!(feature = "setup_single_issuer") {
             // setup_single_issuer() accepts &mut self, no need to rebind
@@ -327,13 +353,32 @@ impl Ring {
             ring_builder.setup_iopoll();
         }
         let entries = IO_URING_SUBMISSION_ENTRIES as u32;
-        Self(ring_builder.build(entries).unwrap())
+        Self {
+            ring: ring_builder.build(entries).unwrap(),
+            defer_taskrun: false,
+        }
     }
 
     /// Blocks if want > 0. want is the number of CQEs to wait for.
     /// Returns the number of SQEs submitted.
-    pub fn submit_and_wait(&self, want: usize) -> usize {
-        match self.0.submitter().submit_and_wait(want) {
+    pub fn submit_and_wait(&mut self, want: usize) -> usize {
+        let result = if self.defer_taskrun && want == 0 {
+            let pending = self.ring.submission().len() as u32;
+            // Deferred completions need GETEVENTS even when there is no wait.
+            // SAFETY: The queue borrow has ended, publishing its tail. This
+            // thread owns the ring, and zero min_complete cannot block.
+            unsafe {
+                self.ring.submitter().enter_sigmask(
+                    pending,
+                    0,
+                    rustix::io_uring::IoringEnterFlags::GETEVENTS,
+                    None,
+                )
+            }
+        } else {
+            self.ring.submitter().submit_and_wait(want)
+        };
+        match result {
             Ok(submitted) => submitted,
             Err(e) => match e.raw_os_error() {
                 EAGAIN | EBUSY | EINTR => {
@@ -352,27 +397,27 @@ impl Ring {
     }
 
     pub fn should_enter(&mut self, want: usize) -> bool {
-        if want > 0 || self.0.params().is_setup_iopoll() {
+        if want > 0 || self.ring.params().is_setup_iopoll() {
             return true;
         }
 
-        let submission = self.0.submission();
-        !submission.is_empty() || submission.cq_overflow()
+        let submission = self.ring.submission();
+        !submission.is_empty() || submission.cq_overflow() || submission.taskrun()
     }
 
     pub fn register_probe(&self) -> rustix_uring::Probe {
         let mut probe = rustix_uring::Probe::new();
-        self.0.submitter().register_probe(&mut probe).unwrap();
+        self.ring.submitter().register_probe(&mut probe).unwrap();
         probe
     }
 
     pub fn get_completion_count(&mut self) -> usize {
-        self.0.completion().len()
+        self.ring.completion().len()
     }
 
     #[inline(always)]
     pub fn get_next_cqe(&mut self) -> Option<CQE> {
-        self.0.completion().next()
+        self.ring.completion().next()
     }
 
     #[inline(always)]
@@ -380,10 +425,10 @@ impl Ring {
         // SAFETY: the pointers in entry have to live until the CQE is processed.
         // This will be the case as long as RingFuture is called from an "async"
         // method.
-        let result = unsafe { self.0.submission().push_multiple(entries) };
+        let result = unsafe { self.ring.submission().push_multiple(entries) };
         if result.is_err() {
             self.submit_and_wait(0);
-            unsafe { self.0.submission().push_multiple(entries) }.expect("Can not push SQE");
+            unsafe { self.ring.submission().push_multiple(entries) }.expect("Can not push SQE");
         }
     }
 }

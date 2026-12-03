@@ -1070,6 +1070,20 @@ pub fn nop() -> UnitFuture<'static> {
     UnitFuture::new(opcode::Nop::new().build(), -1, None, IOType::Nop)
 }
 
+/// Submits I/O and dispatches completions without polling Kimojio tasks.
+///
+/// Use this from a scheduler that polls its own futures on a Kimojio runtime
+/// thread. Set `wait` only when that scheduler has no runnable work and has
+/// armed I/O to wake it for new work or a timer. If `wait` is false, this
+/// function does not wait for a completion.
+///
+/// # Panics
+///
+/// Panics outside a Kimojio task.
+pub fn drive_io(wait: bool) {
+    crate::runtime::drive_io(wait);
+}
+
 /// Support direct command passthrough to underlying devices behind io_uring.
 /// This is useful for fast NVMe command processing bypassing the Linux Block
 /// layer and leveraging specialized NVMe extensions. Some details on passthru

@@ -56,6 +56,11 @@ async fn main() -> Result<(), Errno> {
 
 Please see [CONTRIBUTING.md](CONTRIBUTING.md) for more information on how to contribute to this project.
 
+## ntex
+
+The [kimojio-ntex crate](kimojio-ntex/README.md) runs ntex HTTP clients and
+servers on Kimojio's Linux I/O reactor.
+
 ## Virtual Clock for Testing
 
 Kimojio supports deterministic timing via a virtual clock, enabling tests
