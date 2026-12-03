@@ -16,6 +16,7 @@ description = "A thread-per-core Linux io_uring async runtime optimized for late
 async_fn_in_trait = "allow"
 
 [dependencies]
+concurrent-queue.workspace = true
 futures.workspace = true
 impls.workspace = true
 intrusive-collections.workspace = true
@@ -29,6 +30,7 @@ rustix.workspace = true
 rustix-uring.workspace = true
 scopeguard.workspace = true
 static_assertions.workspace = true
+tokio = { workspace = true, optional = true }
 uuid.workspace = true
 zerocopy.workspace = true
 
@@ -36,6 +38,8 @@ zerocopy.workspace = true
 default = ["tls"]
 # Enable TLS/OpenSSL support
 tls = ["dep:openssl", "dep:kimojio-tls"]
+# Adapters for awaiting cross-thread channels from Tokio.
+tokio = ["dep:tokio"]
 # Enable IoUring feature which optimizes the uring hot path at the tradeoff of
 # requiring the same thread to call io_uring_enter() exclusively, the ring
 # cannot be shared across threads. Requires Linux 6.0 or later.
@@ -78,4 +82,8 @@ harness = false
 
 [[bench]]
 name = "io_scope"
+harness = false
+
+[[bench]]
+name = "cross_thread_channel"
 harness = false

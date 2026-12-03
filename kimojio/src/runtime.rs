@@ -7,8 +7,10 @@ use rustix::thread::sched_getcpu;
 use rustix_uring::Errno;
 
 use crate::{
-    Completion, CompletionState, OwnedFd, RuntimeHandle,
+    Completion, CompletionState, CrossThreadReceiver, RuntimeHandle,
     configuration::{BusyPoll, Configuration, ExitBehavior},
+    cross_thread_channel::cross_thread_channel_unbounded,
+    runtime_handle::RuntimeRequest,
     task::{FutureOrResult, Task, TaskReadyState, TaskState},
     task_ref::create_waker,
     task_state_cell::TaskStateCellRef,
@@ -302,8 +304,8 @@ pub(crate) fn submit_and_complete_io(
 pub struct Runtime {
     busy_poll: BusyPoll,
     exit_behavior: ExitBehavior,
-    server_pipe: OwnedFd,
-    client_pipe: OwnedFd,
+    requests: CrossThreadReceiver<RuntimeRequest>,
+    handle: RuntimeHandle,
     // Runtime is bound to a single thread and must not be sent across threads.
     // io_uring submission/completion queues, TaskState, and virtual clocks are
     // all thread-local resources.
@@ -320,18 +322,19 @@ impl Runtime {
         let mut task_state = TaskState::get();
         task_state.trace_buffer.thread_idx = thread_index;
         task_state.trace_buffer.trace_configuration = trace_buffer_manager;
-        let (server_pipe, client_pipe) = crate::pipe::bipipe();
+        let (tx, requests) =
+            cross_thread_channel_unbounded().expect("create runtime request channel");
         Self {
             busy_poll,
             exit_behavior,
-            server_pipe,
-            client_pipe,
+            requests,
+            handle: RuntimeHandle::new(tx),
             _not_send: std::marker::PhantomData,
         }
     }
 
     pub fn get_handle(&self) -> RuntimeHandle {
-        RuntimeHandle::new(self.client_pipe.try_clone().unwrap())
+        self.handle.clone()
     }
 
     /// Runs the given future until completion.
@@ -345,27 +348,27 @@ impl Runtime {
     where
         Fut: Future + 'static,
     {
+        #[cfg(feature = "tokio")]
+        let _executor = crate::cross_thread_channel::enter_kimojio();
         let mut task_state = TaskState::get();
 
         // Set a new activity_id for each uringruntime thread
         let activity_id = uuid::Uuid::new_v4();
         let tenant_id = uuid::Uuid::nil();
 
-        let task = {
-            let client_pipe = self.client_pipe.try_clone().unwrap();
-            task_state.schedule_new(
-                async move {
-                    let runtime_handle = RuntimeHandle::new(client_pipe);
-                    let _scope = scopeguard::guard((), |_| runtime_handle.close_sync());
-                    main.await
-                },
-                activity_id,
-                tenant_id,
-            )
-        };
+        let (stop_tx, stop_rx) = crate::oneshot();
+        let task = task_state.schedule_new(
+            async move {
+                let _stop = stop_tx;
+                main.await
+            },
+            activity_id,
+            tenant_id,
+        );
 
         crate::runtime_handle::schedule_runtime_server(
-            self.server_pipe.try_clone().unwrap(),
+            self.requests.clone(),
+            stop_rx,
             &mut task_state,
             activity_id,
             tenant_id,

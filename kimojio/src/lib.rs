@@ -25,6 +25,7 @@ mod async_stream;
 mod buffer_pipe;
 mod cancellation_token;
 pub mod configuration;
+mod cross_thread_channel;
 mod errors;
 mod handle_table;
 pub mod io_type;
@@ -32,7 +33,6 @@ mod message_pipe;
 mod mut_in_place_cell;
 pub mod operations;
 pub mod pipe;
-mod pointer_buffer;
 mod prefix_buffer;
 pub mod resolver;
 pub(crate) mod ring_future;
@@ -68,7 +68,13 @@ pub use async_stream::{
 };
 pub use buffer_pipe::{BufferPipe, BufferReadStream, BufferStream, BufferWriteStream};
 pub use cancellation_token::CancellationToken;
+pub use concurrent_queue::{
+    PopError as CrossThreadTryRecvError, PushError as CrossThreadTrySendError,
+};
 use configuration::Configuration;
+pub use cross_thread_channel::{CrossThreadReceiver, CrossThreadSender, cross_thread_channel};
+#[cfg(feature = "tokio")]
+pub use cross_thread_channel::{TokioCrossThreadReceiver, TokioCrossThreadSender};
 pub use errors::{
     CanceledError, ChannelError, TaskHandleError, TimeoutError, errno_from_task_handle_result,
 };
@@ -79,14 +85,12 @@ pub use message_pipe::{
 };
 pub use mut_in_place_cell::MutInPlaceCell;
 use operations::kernel_version;
-use pointer_buffer::{pointer_from_buffer, pointer_to_buffer};
 pub use prefix_buffer::{BufferView, OwnedBuffer, PrefixBuffer, StaticBuffer};
 pub use resolver::{ResolveError, resolve};
 pub use runtime::Runtime;
-pub use runtime_handle::{
-    OpenRequest, OpenRequestHandlerImpl, RuntimeHandle, RuntimeServerRequestEnvelope,
-    create_open_request,
-};
+#[cfg(feature = "tokio")]
+pub use runtime_handle::RuntimeClientPipeTokio;
+pub use runtime_handle::{RuntimeClientPipe, RuntimeClientPipeSync, RuntimeHandle};
 pub use rustix::fd::OwnedFd;
 use rustix::io_uring::io_uring_user_data;
 pub use rustix_uring::Errno;

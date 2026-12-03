@@ -21,6 +21,7 @@ repository = "https://github.com/Azure/kimojio-rs"
 readme = "README.md"
 
 [workspace.dependencies]
+concurrent-queue = "2"
 criterion = { version = "0.8", default-features = false }
 foreign-types-shared = "0.1"
 futures = "0.3"
@@ -51,6 +52,7 @@ rustix-uring = { version = "0.6" }
 scopeguard = "1"
 static_assertions = "1"
 tempfile = "3"
+tokio = { version = "1.54", features = ["net", "rt"] }
 uuid = { version = "1", features = ["v4"] }
 zerocopy = { version = "0.8", features = ["derive"] }
 
