@@ -789,6 +789,32 @@ pub fn recv<'a>(
     )
 }
 
+/// Receives into uninitialized spare capacity.
+///
+/// On success, the returned count is the number of initialized bytes at the
+/// start of `buf`.
+///
+/// # Safety
+///
+/// Do not forget the future after submitting it. Keep the socket and buffer
+/// alive until the operation completes or the future is dropped.
+pub unsafe fn recv_uninit<'a>(
+    fd: &'a impl AsFd,
+    buf: &'a mut [std::mem::MaybeUninit<u8>],
+    flags: RecvFlags,
+) -> UsizeFuture<'a> {
+    let fd = fd.as_fd().as_raw_fd();
+    let len = buf.len().min(u32::MAX as usize) as u32;
+    UsizeFuture::new(
+        opcode::Recv::new(Fd(fd), buf.as_mut_ptr().cast(), len)
+            .flags(flags)
+            .build(),
+        fd,
+        None,
+        IOType::Recv,
+    )
+}
+
 /// Receives a message from a socket.
 ///
 /// Receives a message from the socket, optionally including ancillary data.
@@ -2420,6 +2446,24 @@ pub fn virtual_clock_has_idle_advance() -> bool {
 
 #[cfg(test)]
 mod test {
+    #[crate::test]
+    async fn recv_uninit_reports_the_initialized_prefix() {
+        use super::{RecvFlags, recv_uninit};
+        use std::{io::Write, mem::MaybeUninit, os::unix::net::UnixStream};
+
+        let (socket, mut peer) = UnixStream::pair().unwrap();
+        peer.write_all(b"hello").unwrap();
+        let mut spare = [MaybeUninit::uninit(); 8];
+        // SAFETY: The socket and buffer live through completion.
+        let n = unsafe { recv_uninit(&socket, &mut spare, RecvFlags::empty()) }
+            .await
+            .unwrap();
+        assert_eq!(n, 5);
+        // SAFETY: The receive initialized exactly the returned prefix.
+        let received = unsafe { std::slice::from_raw_parts(spare.as_ptr().cast::<u8>(), n) };
+        assert_eq!(received, b"hello");
+    }
+
     use core::panic;
     use futures::future::join_all;
     use futures::stream::FuturesUnordered;

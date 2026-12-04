@@ -4,7 +4,7 @@ use std::rc::{Rc, Weak};
 use std::task::Poll;
 use std::{any, io, net};
 
-use kimojio::operations::{self, SendFlags};
+use kimojio::operations::{self, RecvFlags, SendFlags};
 use ntex_bytes::{BufMut, BytePage, BytePages, BytesMut};
 use ntex_io::{Handle, IoContext, IoStream, IoTaskStatus, Readiness, types};
 use ntex_util::future::{Either, select};
@@ -127,12 +127,15 @@ async fn read(socket: &Socket, ctx: &IoContext) {
             bytes: Some(ctx.take_read_buf()),
         };
         let bytes = buf.bytes.as_mut().unwrap();
-        let chunk = bytes.chunk_mut();
-        let iov = [iovec {
-            iov_base: chunk.as_mut_ptr().cast(),
-            iov_len: chunk.len(),
-        }];
-        let op = operations::readv(socket, &iov, None);
+        // SAFETY: The task keeps the socket and buffer alive through
+        // completion or cancellation and only writes to the spare capacity.
+        let op = unsafe {
+            operations::recv_uninit(
+                socket,
+                bytes.chunk_mut().as_uninit_slice_mut(),
+                RecvFlags::empty(),
+            )
+        };
         let closing = poll_fn(|cx| match ctx.poll_read_ready(cx) {
             Poll::Ready(Readiness::Close | Readiness::Terminate) => Poll::Ready(()),
             _ => Poll::Pending,
@@ -141,7 +144,7 @@ async fn read(socket: &Socket, ctx: &IoContext) {
             return;
         };
         if let Ok(n) = result {
-            // SAFETY: readv initialized the first `n` bytes of the spare capacity.
+            // SAFETY: The receive initialized the first `n` bytes of the spare capacity.
             unsafe { bytes.advance_mut(n) };
         }
         if ctx.release_read_buf(
