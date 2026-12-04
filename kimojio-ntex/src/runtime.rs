@@ -13,6 +13,9 @@ use ntex_io_uring::{IoUring, Probe};
 use ntex_rt::{BlockFuture, Driver, Notify, PollResult, Runner};
 use rustix::event::{EventfdFlags, eventfd};
 
+// Let socket tasks and the handlers they wake queue their I/O in one turn.
+const TASK_POLLS_PER_TURN: usize = 128;
+
 /// ntex runner that prefers Kimojio for network I/O on Linux.
 ///
 /// The runner keeps ntex's native scheduler. If Kimojio cannot initialize,
@@ -34,7 +37,10 @@ impl Runner for Runtime {
             .block_on(async move {
                 ntex_net::with_reactor(&driver, || {
                     // The native runtime cancels its tasks before Kimojio closes the ring.
-                    ntex_rt::Runtime::new(Box::new(notify)).block_on(future, &*driver);
+                    ntex_rt::Runtime::builder()
+                        .event_interval(TASK_POLLS_PER_TURN)
+                        .build(Box::new(notify))
+                        .block_on(future, &*driver);
                 });
             })
             .unwrap_or_else(|| Err(Box::new("Kimojio stopped before ntex completed")))
