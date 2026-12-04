@@ -117,6 +117,21 @@ fn process_completions(
 
     let mut completions = 0;
     while let Some(cqe) = task_state.get_next_cqe(iopoll) {
+        let id = cqe.user_data();
+        if !iopoll && crate::recv_stream::Receives::is_receive(id) {
+            let flags = cqe.flags();
+            let last = !rustix_uring::cqueue::more(flags);
+            completions += u64::from(last);
+            let op = task_state.receives.operation(id, last);
+            let cell = task_state.into_inner();
+            // Buffer methods, drops and wakers can reenter the runtime.
+            if let Some(waker) = op.complete(flags, cqe.result()) {
+                waker.wake();
+            }
+            drop(op);
+            task_state = cell.borrow_mut();
+            continue;
+        }
         completions += 1;
         // SAFETY: there was one Rc::into_raw when the SQE was successfully
         // submitted and there will be one resulting CQE where we reconstitute
@@ -124,7 +139,7 @@ fn process_completions(
         // Rc::increment_strong_count() so the second CQE used for the timeout
         // will hold a pointer to an Rc<> with a remaining ref count of 1,
         // which is then still safe here.
-        let user_data_ptr = cqe.user_data().ptr();
+        let user_data_ptr = id.ptr();
         // if user_data is None, then this is a timeout completion, we need to skip it
         if user_data_ptr.is_null() {
             // This is a timeout completion, we need to skip it
@@ -549,13 +564,27 @@ impl Runtime {
         }
         drop(tasks_snapshot);
 
+        // Even a forgotten receiver is still registered until its target CQE.
+        let receives = TaskState::get().receives.active();
+        for op in receives {
+            op.abandon();
+            if let Some(id) = op.cancel() {
+                crate::recv_stream::submit_cancel(&mut TaskState::get(), id);
+            }
+        }
+        let mut task_state = TaskState::get();
+        while !task_state.receives.is_idle() {
+            task_state = submit_and_complete_io(task_state, false, false);
+        }
+        let state = &mut *task_state;
+        state.receives.unregister_pools(&state.ring.submitter());
+
         // At this point no task in `task_state.tasks` has a future that can
         // still be holding pending borrowed-buffer I/O, so it is safe to
         // tear down the rest of TaskState (including the io_uring rings).
         // We must still be careful to release our task_state borrow before
         // dropping `old_state`, because arbitrary Drop code may re-enter
         // TaskState::get().
-        let mut task_state = TaskState::get();
         let old_state = std::mem::take(&mut *task_state);
         drop(task_state);
         drop(old_state);

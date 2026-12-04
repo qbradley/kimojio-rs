@@ -41,13 +41,15 @@ rustix = { version = "1", features = [
     "mount",
     "fs",
     "mm",
+    "param",
     "process",
     "rand",
     "system",
     "time",
     "thread",
 ] }
-rustix-uring = { version = "0.6" }
+# The bounded receive SQE extension relies on this release's repr(C) Entry.
+rustix-uring = { version = "=0.6.0" }
 scopeguard = "1"
 static_assertions = "1"
 tempfile = "3"

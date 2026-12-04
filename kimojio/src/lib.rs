@@ -34,6 +34,7 @@ pub mod operations;
 pub mod pipe;
 mod pointer_buffer;
 mod prefix_buffer;
+pub mod recv_stream;
 pub mod resolver;
 pub(crate) mod ring_future;
 mod runtime;

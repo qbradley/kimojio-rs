@@ -313,7 +313,9 @@ impl TraceBuffer {
     }
 }
 
-pub struct Ring(IoUring);
+pub struct Ring {
+    ring: IoUring,
+}
 
 impl Ring {
     pub fn new(iopoll: bool) -> Self {
@@ -327,13 +329,15 @@ impl Ring {
             ring_builder.setup_iopoll();
         }
         let entries = IO_URING_SUBMISSION_ENTRIES as u32;
-        Self(ring_builder.build(entries).unwrap())
+        Self {
+            ring: ring_builder.build(entries).unwrap(),
+        }
     }
 
     /// Blocks if want > 0. want is the number of CQEs to wait for.
     /// Returns the number of SQEs submitted.
     pub fn submit_and_wait(&self, want: usize) -> usize {
-        match self.0.submitter().submit_and_wait(want) {
+        match self.ring.submitter().submit_and_wait(want) {
             Ok(submitted) => submitted,
             Err(e) => match e.raw_os_error() {
                 EAGAIN | EBUSY | EINTR => {
@@ -352,27 +356,31 @@ impl Ring {
     }
 
     pub fn should_enter(&mut self, want: usize) -> bool {
-        if want > 0 || self.0.params().is_setup_iopoll() {
+        if want > 0 || self.ring.params().is_setup_iopoll() {
             return true;
         }
 
-        let submission = self.0.submission();
+        let submission = self.ring.submission();
         !submission.is_empty() || submission.cq_overflow()
     }
 
     pub fn register_probe(&self) -> rustix_uring::Probe {
         let mut probe = rustix_uring::Probe::new();
-        self.0.submitter().register_probe(&mut probe).unwrap();
+        self.ring.submitter().register_probe(&mut probe).unwrap();
         probe
     }
 
+    pub(crate) fn submitter(&self) -> rustix_uring::Submitter<'_> {
+        self.ring.submitter()
+    }
+
     pub fn get_completion_count(&mut self) -> usize {
-        self.0.completion().len()
+        self.ring.completion().len()
     }
 
     #[inline(always)]
     pub fn get_next_cqe(&mut self) -> Option<CQE> {
-        self.0.completion().next()
+        self.ring.completion().next()
     }
 
     #[inline(always)]
@@ -380,10 +388,10 @@ impl Ring {
         // SAFETY: the pointers in entry have to live until the CQE is processed.
         // This will be the case as long as RingFuture is called from an "async"
         // method.
-        let result = unsafe { self.0.submission().push_multiple(entries) };
+        let result = unsafe { self.ring.submission().push_multiple(entries) };
         if result.is_err() {
             self.submit_and_wait(0);
-            unsafe { self.0.submission().push_multiple(entries) }.expect("Can not push SQE");
+            unsafe { self.ring.submission().push_multiple(entries) }.expect("Can not push SQE");
         }
     }
 }
@@ -481,6 +489,8 @@ pub struct TaskState {
     // The I/O URing for this thread (with IO Poll enabled)
     pub ring_poll: Ring,
 
+    pub(crate) receives: crate::recv_stream::Receives,
+
     pub(crate) trace_buffer: TraceBuffer,
 
     // Statistics for this thread (TODO replace with trace buffer analysis)
@@ -548,6 +558,7 @@ impl TaskState {
             thread_id: std::thread::current().id(),
             ring,
             ring_poll,
+            receives: crate::recv_stream::Receives::default(),
             trace_buffer: TraceBuffer::default(),
             stats: URingStats::new(),
             enter_stats: EnterStats::new(),
@@ -770,6 +781,13 @@ impl TaskState {
     #[inline(always)]
     pub fn submit(&mut self, entries: &[SQE]) {
         self.ring.submit(entries)
+    }
+
+    pub(crate) fn submit_receive(&mut self, entry: rustix_uring::squeue::Entry) {
+        #[cfg(feature = "io_uring_cmd")]
+        let entry = SQE::from(entry);
+        self.stats.increment_in_flight_io(1);
+        self.submit(&[entry]);
     }
 
     #[inline(always)]
