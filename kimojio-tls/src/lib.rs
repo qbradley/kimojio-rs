@@ -24,13 +24,74 @@ mod worker_bio;
 #[cfg(all(test, target_os = "linux"))]
 mod worker_tests;
 
-/// An owned kTLS plaintext send requested by OpenSSL.
+/// A TLS record type from OpenSSL or the kernel.
 ///
-/// `None` sends ordinary application data. `Some` requires a Linux
-/// `TLS_SET_RECORD_TYPE` ancillary message with that record type.
+/// Unrecognized values are preserved so that OpenSSL can handle them.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct RecordType(u8);
+
+impl RecordType {
+    pub const ALERT: Self = Self(21);
+    pub const HANDSHAKE: Self = Self(22);
+    pub const APPLICATION_DATA: Self = Self(23);
+
+    pub fn from_byte(byte: u8) -> Self {
+        Self(byte)
+    }
+
+    pub fn as_byte(self) -> u8 {
+        self.0
+    }
+}
+
+/// How the kernel assigns the record type for a plaintext send.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RequestType {
+    /// Send application data without ancillary data.
+    ApplicationData,
+    /// Set the record type with `TLS_SET_RECORD_TYPE`, even for application data.
+    Explicit(RecordType),
+}
+
+/// An owned kTLS plaintext send requested by OpenSSL.
 pub struct WorkerWrite {
     pub bytes: Vec<u8>,
-    pub record_type: Option<u8>,
+    pub request_type: RequestType,
+}
+
+/// Plaintext and its record type, or the end of the socket receive stream.
+pub enum ReceivedRecord {
+    Eof,
+    /// Contains the payload without a TLS record header. The payload can be empty.
+    Record {
+        bytes: Vec<u8>,
+        record_type: RecordType,
+    },
+}
+
+type FinishWorker<T> = fn(&TlsServerInner, Result<T, Errno>);
+
+/// A claim on one worker request. Dropping it without a result aborts its socket.
+#[must_use]
+pub struct WorkerCompletion<'a, T> {
+    owner: &'a TlsServerInner,
+    finish: Option<FinishWorker<T>>,
+}
+
+impl<T> WorkerCompletion<'_, T> {
+    /// Delivers the result to the BIO that issued the request.
+    pub fn complete(mut self, result: Result<T, Errno>) {
+        let finish = self.finish.take().expect("worker claim already completed");
+        finish(self.owner, result);
+    }
+}
+
+impl<T> Drop for WorkerCompletion<'_, T> {
+    fn drop(&mut self) {
+        if self.finish.is_some() {
+            self.owner.abort_socket();
+        }
+    }
 }
 
 unsafe extern "C" {
@@ -164,9 +225,15 @@ enum Transport {
 struct SocketBio {
     fd: OwnedFd,
     write: RefCell<Option<SocketWrite>>,
-    aborted: Cell<bool>,
+    mode: SocketMode,
+}
+
+enum SocketMode {
+    Native {
+        aborted: Cell<bool>,
+    },
     #[cfg(target_os = "linux")]
-    worker: Option<Box<worker_bio::WorkerBio>>,
+    Worker(Box<worker_bio::WorkerBio>),
 }
 
 struct SocketSigpipeGuard {
@@ -544,15 +611,27 @@ impl TlsServer {
         let bio = NonNull::new(unsafe { ffi::BIO_new_socket(socket.as_raw_fd(), 0) })
             .ok_or_else(|| TlsServerError::TlsError(get_ssl_error()))?;
         #[cfg(target_os = "linux")]
-        let (bio, worker) = if read_worker || write_worker {
-            let (bio, worker) =
-                worker_bio::WorkerBio::new(bio, socket.as_raw_fd(), read_worker, write_worker)?;
-            (bio, Some(worker))
-        } else {
-            (bio, None)
+        let (bio, mode) = match worker_bio::WorkerDirections::from_flags(read_worker, write_worker)
+        {
+            Some(directions) => {
+                let (bio, worker) =
+                    worker_bio::WorkerBio::new(bio, socket.as_raw_fd(), directions)?;
+                (bio, SocketMode::Worker(worker))
+            }
+            None => (
+                bio,
+                SocketMode::Native {
+                    aborted: Cell::new(false),
+                },
+            ),
         };
         #[cfg(not(target_os = "linux"))]
-        let _ = (read_worker, write_worker);
+        let mode = {
+            let _ = (read_worker, write_worker);
+            SocketMode::Native {
+                aborted: Cell::new(false),
+            }
+        };
         if is_server {
             ssl.set_accept_state();
         } else {
@@ -579,43 +658,11 @@ impl TlsServer {
                 transport: Transport::Socket(SocketBio {
                     fd: socket,
                     write: RefCell::new(None),
-                    aborted: Cell::new(false),
-                    #[cfg(target_os = "linux")]
-                    worker,
+                    mode,
                 }),
                 state: Cell::new(TlsHandleState::Handshake),
             }),
         })
-    }
-
-    /// Reports effective worker I/O in transmit, receive order.
-    /// This uses the same handshake, opt-in, and offload gates as the BIO.
-    pub fn worker_directions(&self) -> (bool, bool) {
-        self.inner.worker_directions()
-    }
-
-    /// Claims one pending read, returning its maximum plaintext length.
-    /// Retry EAGAIN in the runtime. An abandoned claim must abort the socket.
-    pub fn take_worker_read(&self) -> Option<usize> {
-        self.inner.take_worker_read()
-    }
-
-    /// Completes a claimed read with plaintext and its ancillary record
-    /// type. `None` means EOF and requires an empty payload; `Some`
-    /// also permits empty TLS records. Do not include a record header.
-    pub fn finish_worker_read(&self, result: Result<(Vec<u8>, Option<u8>), Errno>) {
-        self.inner.finish_worker_read(result)
-    }
-
-    /// Claims one pending plaintext send. Keep its bytes and ancillary
-    /// storage alive through completion; abort if the claim is abandoned.
-    pub fn take_worker_write(&self) -> Option<WorkerWrite> {
-        self.inner.take_worker_write()
-    }
-
-    /// Completes a claimed send. Control records must be sent atomically.
-    pub fn finish_worker_write(&self, result: Result<usize, Errno>) {
-        self.inner.finish_worker_write(result)
     }
 
     pub fn split(self) -> (TlsServerShared, TlsServerShared) {
@@ -652,6 +699,25 @@ macro_rules! impl_tls_server_methods {
             /// Each direction can independently fall back to userspace.
             pub fn ktls_offload(&self) -> (bool, bool) {
                 self.inner.ktls_offload()
+            }
+
+            /// Reports effective worker I/O in transmit, receive order.
+            pub fn worker_directions(&self) -> (bool, bool) {
+                self.inner.worker_directions()
+            }
+
+            /// Claims a pending read and returns its maximum plaintext length.
+            /// Retry `EAGAIN` before completing the claim.
+            pub fn take_worker_read(
+                &self,
+            ) -> Option<(usize, WorkerCompletion<'_, ReceivedRecord>)> {
+                self.inner.take_worker_read()
+            }
+
+            /// Claims a pending plaintext send. Send control records atomically.
+            /// Keep the bytes and ancillary storage alive until the kernel completes the send.
+            pub fn take_worker_write(&self) -> Option<(WorkerWrite, WorkerCompletion<'_, usize>)> {
+                self.inner.take_worker_write()
             }
 
             /// Aborts an outstanding socket write and disables further TLS I/O.
@@ -740,15 +806,26 @@ impl TlsServerInner {
     #[cfg(target_os = "linux")]
     fn worker(&self) -> Option<&worker_bio::WorkerBio> {
         match &self.transport {
-            Transport::Socket(socket) => socket.worker.as_deref(),
-            Transport::Buffered(_) => None,
+            Transport::Socket(SocketBio {
+                mode: SocketMode::Worker(worker),
+                ..
+            }) => Some(worker),
+            _ => None,
         }
     }
 
-    fn take_worker_read(&self) -> Option<usize> {
+    fn take_worker_read(&self) -> Option<(usize, WorkerCompletion<'_, ReceivedRecord>)> {
         #[cfg(target_os = "linux")]
         if let Some(worker) = self.worker() {
-            return worker.take_read();
+            return worker.take_read().map(|len| {
+                (
+                    len,
+                    WorkerCompletion {
+                        owner: self,
+                        finish: Some(Self::finish_worker_read),
+                    },
+                )
+            });
         }
         None
     }
@@ -761,41 +838,44 @@ impl TlsServerInner {
         (false, false)
     }
 
-    fn finish_worker_read(&self, result: Result<(Vec<u8>, Option<u8>), Errno>) {
-        #[cfg(target_os = "linux")]
-        if let Some(worker) = self.worker() {
-            worker.finish_read(result);
-            return;
-        }
-        let _ = result;
+    #[cfg(target_os = "linux")]
+    fn finish_worker_read(&self, result: Result<ReceivedRecord, Errno>) {
+        self.worker().unwrap().finish_read(result);
     }
 
-    fn take_worker_write(&self) -> Option<WorkerWrite> {
+    fn take_worker_write(&self) -> Option<(WorkerWrite, WorkerCompletion<'_, usize>)> {
         #[cfg(target_os = "linux")]
         if let Some(worker) = self.worker() {
-            return worker.take_write();
+            return worker.take_write().map(|request| {
+                (
+                    request,
+                    WorkerCompletion {
+                        owner: self,
+                        finish: Some(Self::finish_worker_write),
+                    },
+                )
+            });
         }
         None
     }
 
+    #[cfg(target_os = "linux")]
     fn finish_worker_write(&self, result: Result<usize, Errno>) {
-        #[cfg(target_os = "linux")]
-        if let Some(worker) = self.worker() {
-            worker.finish_write(result);
-        }
-        let _ = result;
+        self.worker().unwrap().finish_write(result);
     }
 
     fn abort_socket(&self) {
         let Transport::Socket(socket) = &self.transport else {
             return;
         };
-        #[cfg(target_os = "linux")]
-        if let Some(worker) = &socket.worker {
-            worker.abort();
+        match &socket.mode {
+            SocketMode::Native { aborted } => {
+                aborted.set(true);
+                let _ = rustix::net::shutdown(&socket.fd, rustix::net::Shutdown::Both);
+            }
+            #[cfg(target_os = "linux")]
+            SocketMode::Worker(worker) => worker.abort(),
         }
-        socket.aborted.set(true);
-        let _ = rustix::net::shutdown(&socket.fd, rustix::net::Shutdown::Both);
     }
 
     fn abort_socket_write(&self) {
@@ -811,11 +891,7 @@ impl TlsServerInner {
             self.abort_socket();
         }
         #[cfg(target_os = "linux")]
-        if socket
-            .worker
-            .as_ref()
-            .is_some_and(|worker| worker.pending())
-        {
+        if self.worker().is_some_and(|worker| worker.pending()) {
             self.abort_socket();
         }
     }
@@ -862,19 +938,15 @@ impl TlsServerInner {
         let Transport::Socket(socket) = &self.transport else {
             return None;
         };
-        #[cfg(target_os = "linux")]
-        if let Some(worker) = &socket.worker {
-            if worker.aborted.get() {
-                socket.aborted.set(true);
+        let aborted = match &socket.mode {
+            SocketMode::Native { aborted } => aborted.get(),
+            #[cfg(target_os = "linux")]
+            SocketMode::Worker(worker) => {
+                worker.update_handshake(self.ssl.is_init_finished());
+                worker.is_aborted()
             }
-            worker.ready.set(self.ssl.is_init_finished());
-        }
-        let errno = if socket.aborted.get() {
-            Errno::PIPE
-        } else {
-            return None;
         };
-        Some(Response::Fail(TlsServerError::Errno(errno)))
+        aborted.then_some(Response::Fail(TlsServerError::Errno(Errno::PIPE)))
     }
 
     fn application_bio(&self) -> Option<&ApplicationBio> {

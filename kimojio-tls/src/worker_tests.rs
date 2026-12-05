@@ -39,7 +39,7 @@ fn server_context(version: SslVersion) -> openssl::ssl::SslContext {
 /// tests exercise OpenSSL integration, not the runtime's io_uring scheduling.
 fn service_workers(tls: &TlsServer, reads: &mut usize, writes: &mut usize) {
     let fd = tls.socket_bio_fd().unwrap().as_raw_fd();
-    if let Some(request) = tls.take_worker_write() {
+    if let Some((request, claim)) = tls.take_worker_write() {
         *writes += 1;
         let deadline = Instant::now() + Duration::from_secs(5);
         loop {
@@ -51,7 +51,7 @@ fn service_workers(tls: &TlsServer, reads: &mut usize, writes: &mut usize) {
             let mut msg: libc::msghdr = unsafe { std::mem::zeroed() };
             msg.msg_iov = &mut iov;
             msg.msg_iovlen = 1;
-            if let Some(record_type) = request.record_type {
+            if let RequestType::Explicit(record_type) = request.request_type {
                 msg.msg_control = control.as_mut_ptr().cast();
                 msg.msg_controllen = unsafe { libc::CMSG_SPACE(1) } as usize;
                 unsafe {
@@ -59,24 +59,24 @@ fn service_workers(tls: &TlsServer, reads: &mut usize, writes: &mut usize) {
                     (*cmsg).cmsg_level = 282;
                     (*cmsg).cmsg_type = 1;
                     (*cmsg).cmsg_len = libc::CMSG_LEN(1) as usize;
-                    *libc::CMSG_DATA(cmsg) = record_type;
+                    *libc::CMSG_DATA(cmsg) = record_type.as_byte();
                 }
             }
             let amount = unsafe { libc::sendmsg(fd, &msg, libc::MSG_NOSIGNAL) };
             if amount >= 0 {
-                tls.finish_worker_write(Ok(amount as usize));
+                claim.complete(Ok(amount as usize));
                 break;
             }
             let error = Errno::from_io_error(&std::io::Error::last_os_error()).unwrap();
             if error != Errno::AGAIN {
-                tls.finish_worker_write(Err(error));
+                claim.complete(Err(error));
                 break;
             }
             assert!(Instant::now() < deadline, "worker send timed out");
             std::thread::sleep(Duration::from_millis(1));
         }
     }
-    if let Some(length) = tls.take_worker_read() {
+    if let Some((length, claim)) = tls.take_worker_read() {
         *reads += 1;
         let mut bytes = vec![0; length];
         let deadline = Instant::now() + Duration::from_secs(5);
@@ -94,24 +94,25 @@ fn service_workers(tls: &TlsServer, reads: &mut usize, writes: &mut usize) {
             let amount = unsafe { libc::recvmsg(fd, &mut msg, 0) };
             if amount >= 0 {
                 bytes.truncate(amount as usize);
-                let record_type = if amount == 0 && msg.msg_controllen == 0 {
-                    None
+                let record = if amount == 0 && msg.msg_controllen == 0 {
+                    ReceivedRecord::Eof
                 } else {
-                    unsafe {
+                    let record_type = unsafe {
                         assert_eq!(msg.msg_flags & libc::MSG_CTRUNC, 0);
                         let cmsg = libc::CMSG_FIRSTHDR(&msg);
                         assert!(!cmsg.is_null());
                         assert_eq!((*cmsg).cmsg_level, 282);
                         assert_eq!((*cmsg).cmsg_type, 2);
-                        Some(*libc::CMSG_DATA(cmsg))
-                    }
+                        RecordType::from_byte(*libc::CMSG_DATA(cmsg))
+                    };
+                    ReceivedRecord::Record { bytes, record_type }
                 };
-                tls.finish_worker_read(Ok((bytes, record_type)));
+                claim.complete(Ok(record));
                 break;
             }
             let error = Errno::from_io_error(&std::io::Error::last_os_error()).unwrap();
             if error != Errno::AGAIN {
-                tls.finish_worker_read(Err(error));
+                claim.complete(Err(error));
                 break;
             }
             assert!(Instant::now() < deadline, "worker receive timed out");

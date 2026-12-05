@@ -2,12 +2,11 @@
 // Licensed under the MIT License.
 //! Asynchronous streams created by [`crate::ktlscontext::KTlsContext`].
 
-use std::cell::{Cell, Ref, RefCell};
+use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 use std::time::Instant;
 
-use kimojio_tls::{Response, TlsServer};
-use openssl::ssl::SslRef;
+use kimojio_tls::{Response, TlsServer, TlsServerShared};
 
 use crate::operations::{timeout_from_deadline, wait_socket_ready};
 use crate::tlscontext::as_io_error;
@@ -22,6 +21,14 @@ use crate::{
 /// can consume or transmit part of a record before Linux reports cancellation.
 pub struct KTlsStream {
     connection: Option<Rc<Connection>>,
+    tls_info: KTlsInfo,
+}
+
+/// Negotiated parameters captured when the TLS handshake completes.
+pub struct KTlsInfo {
+    pub version: String,
+    pub cipher: Option<String>,
+    pub alpn: Option<Vec<u8>>,
 }
 
 /// The read half of a kernel TLS stream.
@@ -44,7 +51,9 @@ pub struct KTlsOffload {
 }
 
 struct Connection {
-    tls: RefCell<TlsServer>,
+    tls: RefCell<TlsServerShared>,
+    // Claims borrow this handle across I/O without holding the SSL borrow.
+    worker: TlsServerShared,
     fd: Rc<OwnedFd>,
     read_io: AsyncLock<()>,
     write_io: AsyncLock<()>,
@@ -79,9 +88,18 @@ impl KTlsStream {
                 Response::WantWrite => wait_socket_ready(&fd, true, deadline).await?,
             }
         }
+        let ssl = tls.get_ssl();
+        let tls_info = KTlsInfo {
+            version: ssl.version_str().to_owned(),
+            cipher: ssl.current_cipher().map(|cipher| cipher.name().to_owned()),
+            alpn: ssl.selected_alpn_protocol().map(<[u8]>::to_vec),
+        };
+        let (tls, worker) = tls.split();
         Ok(Self {
+            tls_info,
             connection: Some(Rc::new(Connection {
                 tls: RefCell::new(tls),
+                worker,
                 fd,
                 read_io: AsyncLock::new(()),
                 write_io: AsyncLock::new(()),
@@ -97,12 +115,10 @@ impl KTlsStream {
             .map_or_else(KTlsOffload::default, |connection| connection.offload())
     }
 
-    /// Borrows connection metadata, including the negotiated version and cipher.
+    /// Returns the parameters captured when the TLS handshake completed.
     /// Returns `None` after the stream has been closed.
-    pub fn get_ssl(&self) -> Option<Ref<'_, SslRef>> {
-        self.connection
-            .as_ref()
-            .map(|connection| Ref::map(connection.tls.borrow(), TlsServer::get_ssl))
+    pub fn tls_info(&self) -> Option<&KTlsInfo> {
+        self.connection.as_ref().map(|_| &self.tls_info)
     }
 
     fn connection(&self) -> Result<&Connection, Errno> {
@@ -112,50 +128,46 @@ impl KTlsStream {
 
 impl Connection {
     fn offload(&self) -> KTlsOffload {
-        let (tx, rx) = self.tls.borrow().ktls_offload();
+        let (tx, rx) = self.worker.ktls_offload();
         KTlsOffload { tx, rx }
     }
 
     fn abort(&self) {
-        self.tls.borrow().abort_socket();
+        self.worker.abort_socket();
     }
 
     async fn wait(&self, direction: Direction, deadline: Option<Instant>) -> Result<(), Errno> {
-        let (write_worker, read_worker) = self.tls.borrow().worker_directions();
+        let (write_worker, read_worker) = self.worker.worker_directions();
         match direction {
             Direction::Read if read_worker => {
                 let _io = self.read_io.lock().await?;
-                let Some(len) = self.tls.borrow().take_worker_read() else {
+                let Some((len, claim)) = self.worker.take_worker_read() else {
                     // The other half serviced the same BIO request.
                     return Ok(());
                 };
-                let mut pending = AbortOnDrop::new(self, Abort::Connection);
                 let result = ktls_io::read_record(self.fd.clone(), len, deadline).await;
                 if matches!(result, Err(Errno::TIME | Errno::TIMEDOUT | Errno::CANCELED)) {
                     return result.map(|_| ());
                 }
-                self.tls.borrow().finish_worker_read(result);
-                pending.done();
+                claim.complete(result);
                 Ok(())
             }
             Direction::Write if write_worker => {
                 let _io = self.write_io.lock().await?;
-                let Some(write) = self.tls.borrow().take_worker_write() else {
+                let Some((write, claim)) = self.worker.take_worker_write() else {
                     return Ok(());
                 };
-                let mut pending = AbortOnDrop::new(self, Abort::Connection);
                 let result = ktls_io::write_record(
                     self.fd.clone(),
                     write.bytes,
-                    write.record_type,
+                    write.request_type,
                     deadline,
                 )
                 .await;
                 if matches!(result, Err(Errno::TIME | Errno::TIMEDOUT | Errno::CANCELED)) {
                     return result.map(|_| ());
                 }
-                self.tls.borrow().finish_worker_write(result);
-                pending.done();
+                claim.complete(result);
                 Ok(())
             }
             direction => {
@@ -167,7 +179,7 @@ impl Connection {
     async fn drive(
         &self,
         deadline: Option<Instant>,
-        mut step: impl FnMut(&mut TlsServer) -> Response,
+        mut step: impl FnMut(&mut TlsServerShared) -> Response,
     ) -> Result<usize, Errno> {
         loop {
             timeout_from_deadline(deadline)?;
@@ -223,7 +235,7 @@ impl Connection {
     async fn shutdown(&self) -> Result<(), Errno> {
         if !self.write_shutdown.get() {
             let mut pending = AbortOnDrop::new(self, Abort::Connection);
-            self.drive(None, TlsServer::shutdown_write).await?;
+            self.drive(None, TlsServerShared::shutdown_write).await?;
             self.write_shutdown.set(true);
             pending.done();
         }
@@ -257,7 +269,7 @@ impl<'a> AbortOnDrop<'a> {
 impl Drop for AbortOnDrop<'_> {
     fn drop(&mut self) {
         match self.action {
-            Some(Abort::PendingWrite) => self.connection.tls.borrow().abort_socket_write(),
+            Some(Abort::PendingWrite) => self.connection.worker.abort_socket_write(),
             Some(Abort::Connection) => self.connection.abort(),
             None => {}
         }
