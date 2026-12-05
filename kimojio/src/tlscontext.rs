@@ -64,7 +64,7 @@ impl TlsContext {
     }
 }
 
-fn as_openssl_error(error: openssl::error::ErrorStack) -> Errno {
+pub(crate) fn as_openssl_error(error: openssl::error::ErrorStack) -> Errno {
     let activity_id = operations::get_activity_id();
     for error in error.errors() {
         operations::write_event(Events::TlsError {
@@ -1407,7 +1407,9 @@ certificate = {ca_cert_file}
             Ok(cert.build())
         }
 
-        fn new_self_signed_certificate(san: Vec<String>) -> std::io::Result<(X509, PKey<Private>)> {
+        pub(crate) fn new_self_signed_certificate(
+            san: Vec<String>,
+        ) -> std::io::Result<(X509, PKey<Private>)> {
             let key_pair = new_key_pair()?;
             let common_name = san.first().map(String::as_str).unwrap_or("kimojio.test");
             let subject = new_subject(common_name).map_err(openssl_error)?;

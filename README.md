@@ -52,6 +52,52 @@ async fn main() -> Result<(), Errno> {
 }
 ```
 
+## Kernel TLS
+
+The `tls` Cargo feature includes `KTlsContext` and `KTlsStream` for Linux TCP sockets.
+`TlsContext` and `TlsStream` do not change.
+
+```rust
+use kimojio::ktlscontext::KTlsContext;
+
+let ctx = KTlsContext::from_openssl(ssl_context)
+    .with_async_read(false)
+    .with_async_write(true);
+let stream = ctx.client(connected_socket, deadline).await?;
+let offload = stream.ktls_offload();
+```
+
+`KTlsContext::server` accepts an established TCP socket on the server side.
+`KTlsStream` implements `AsyncStreamRead`, `AsyncStreamWrite`, and `SplittableStream`.
+
+### When to use kernel workers
+
+With kernel TLS, Linux handles record encryption and decryption. By default,
+the calling Kimojio runtime thread does that work in the kernel. The two
+configuration methods change which thread does the work, not whether Linux
+offloads TLS:
+
+- `with_async_read(true)` sends offloaded receives to io_uring kernel workers.
+  The workers can decrypt incoming records instead of the calling thread.
+- `with_async_write(true)` sends offloaded writes to io_uring kernel workers.
+  The workers can encrypt outgoing application records instead of the calling thread.
+
+These settings can free the calling thread to run other tasks while kernel
+workers use other cores. Worker dispatch adds overhead and can increase total
+CPU use. If encryption or decryption limits throughput on a busy runtime thread,
+try the corresponding setting and measure throughput, latency, and CPU use.
+
+If Linux or OpenSSL cannot offload a direction, OpenSSL processes those records
+in userspace and the corresponding setting has no effect. `ktls_offload()`
+reports which directions use kernel TLS. OpenSSL sends handshake records,
+including TLS key updates, through its native socket BIO.
+
+To require kernel offload in the TLS 1.3 tests, run:
+
+```sh
+KIMOJIO_REQUIRE_KTLS=1 cargo test -p kimojio --features tls ktlsstream::tests
+```
+
 ## Contributing
 
 Please see [CONTRIBUTING.md](CONTRIBUTING.md) for more information on how to contribute to this project.

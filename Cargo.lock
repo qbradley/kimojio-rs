@@ -491,9 +491,12 @@ dependencies = [
 name = "kimojio-tls"
 version = "0.19.1"
 dependencies = [
+ "errno",
  "foreign-types-shared",
+ "libc",
  "openssl",
  "openssl-sys",
+ "rustix",
  "rustix-uring",
  "static_assertions",
 ]

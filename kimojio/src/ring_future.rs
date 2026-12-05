@@ -226,6 +226,7 @@ impl<'a, T: Unpin, C: MakeResult<T>> Future for RingFuture<'a, T, C> {
                     activity_id,
                     tag,
                     canceled: false,
+                    abandoned: false,
                 };
                 Poll::Pending
             }
@@ -350,22 +351,25 @@ impl<'a, T: Unpin, C: MakeResult<T>> Drop for RingFuture<'a, T, C> {
                 }
             }
 
-            let abandoned = completion.state.use_mut(|state| {
-                if let CompletionState::Completed {
+            let abandoned = completion.state.use_mut(|state| match state {
+                CompletionState::Submitted { abandoned, .. } => {
+                    *abandoned = true;
+                    task_state.abandoned_io[usize::from(completion.iopoll)] += 1;
+                    None
+                }
+                CompletionState::Completed {
                     result,
                     #[cfg(feature = "io_uring_cmd")]
                     big_cqe,
-                } = state
-                {
+                } => {
                     completion.finish_close(*result);
                     #[cfg(not(feature = "io_uring_cmd"))]
                     let big_cqe = &[0; 2];
                     let result = result.map(|value| C::make_success(value, big_cqe));
                     *state = CompletionState::Terminated;
                     Some(result)
-                } else {
-                    None
                 }
+                CompletionState::Idle { .. } | CompletionState::Terminated => None,
             });
             drop(task_state);
             drop(abandoned);
@@ -424,6 +428,48 @@ impl MakeResult<[u64; 2]> for ResultToCqe {
 mod test {
     use crate::{AsyncEvent, Errno, OwnedFd, operations};
     use std::rc::Rc;
+
+    #[test]
+    fn shutdown_releases_abandoned_owned_requests() {
+        use rustix_uring::{opcode::Timeout, types::Timespec};
+        use std::{cell::Cell, time::Duration};
+
+        struct DropProbe(Rc<Cell<bool>>);
+
+        impl Drop for DropProbe {
+            fn drop(&mut self) {
+                self.0.set(true);
+            }
+        }
+
+        for submit_before_shutdown in [false, true] {
+            let dropped = Rc::new(Cell::new(false));
+            let probe = DropProbe(dropped.clone());
+            let result = crate::run(0, async move {
+                let request = Box::new((Timespec::from(Duration::from_secs(60)), probe));
+                let entry = Timeout::new(&request.0).build();
+                let mut timeout = std::pin::pin!(super::UnitFuture::with_polled(
+                    entry,
+                    -1,
+                    None,
+                    crate::io_type::IOType::Timeout,
+                    false,
+                    crate::CompletionResources::Box(request),
+                ));
+                assert!(futures::poll!(timeout.as_mut()).is_pending());
+                if submit_before_shutdown {
+                    operations::nop().await.unwrap();
+                }
+                operations::shutdown_loop();
+                std::future::pending::<()>().await;
+            });
+            assert!(result.is_none());
+            assert!(
+                dropped.get(),
+                "shutdown did not release the pending request"
+            );
+        }
+    }
 
     async fn completion_result<T: Unpin, C: super::MakeResult<T>>(
         future: &super::RingFuture<'_, T, C>,

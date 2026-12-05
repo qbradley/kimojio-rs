@@ -10,9 +10,12 @@ readme.workspace = true
 description = "Kimojio OpenSSL integration"
 
 [dependencies]
+errno = "0.3"
 foreign-types-shared.workspace = true
+libc.workspace = true
 openssl.workspace = true
 openssl-sys.workspace = true
+rustix = { workspace = true, features = ["net"] }
 rustix-uring.workspace = true
 
 [dev-dependencies]

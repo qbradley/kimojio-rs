@@ -28,6 +28,12 @@ pub mod configuration;
 mod errors;
 mod handle_table;
 pub mod io_type;
+#[cfg(feature = "tls")]
+mod ktls_io;
+#[cfg(feature = "tls")]
+pub mod ktlscontext;
+#[cfg(feature = "tls")]
+pub mod ktlsstream;
 mod message_pipe;
 mod mut_in_place_cell;
 pub mod operations;
@@ -115,6 +121,7 @@ enum CompletionState {
         activity_id: Uuid,
         tag: u32,
         canceled: bool,
+        abandoned: bool,
     },
     /// The I/O is completed
     Completed {

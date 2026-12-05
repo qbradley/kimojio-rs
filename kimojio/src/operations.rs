@@ -544,7 +544,7 @@ pub async fn connect(fd: &impl AsFd, addr: &SocketAddr) -> Result<(), Errno> {
     connect_with_timeout(fd, addr, None).await
 }
 
-fn timeout_from_deadline(deadline: Option<Instant>) -> Result<Option<Duration>, Errno> {
+pub(crate) fn timeout_from_deadline(deadline: Option<Instant>) -> Result<Option<Duration>, Errno> {
     match deadline {
         Some(deadline) => deadline
             .checked_duration_since(crate::clock_now())
@@ -552,6 +552,28 @@ fn timeout_from_deadline(deadline: Option<Instant>) -> Result<Option<Duration>, 
             .ok_or(Errno::TIMEDOUT),
         None => Ok(None),
     }
+}
+
+#[cfg(feature = "tls")]
+pub(crate) async fn wait_socket_ready(
+    fd: &OwnedFd,
+    writable: bool,
+    deadline: Option<Instant>,
+) -> Result<(), Errno> {
+    let timeout = timeout_from_deadline(deadline)?;
+    let fd = fd.as_raw_fd();
+    let (events, io_type) = if writable {
+        (libc::POLLOUT, IOType::Write)
+    } else {
+        (libc::POLLIN, IOType::Read)
+    };
+    UnitFuture::new(
+        opcode::PollAdd::new(Fd(fd), events as u32).build(),
+        fd,
+        timeout,
+        io_type,
+    )
+    .await
 }
 
 /// Connects a socket to a peer address with a deadline.
