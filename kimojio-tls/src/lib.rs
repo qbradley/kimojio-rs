@@ -205,35 +205,36 @@ pub struct TlsServerShared {
 }
 
 struct TlsServerInner {
-    ssl: Ssl,
     transport: Transport,
     state: Cell<TlsHandleState>,
 }
 
 struct SocketWrite {
     // OpenSSL's kTLS record layer may retain this allocation after WANT_WRITE.
-    // TlsServerInner drops SSL before this buffer, including after an abort.
+    // SocketBio drops SSL before this buffer, including after an abort.
     buffer: Box<[u8]>,
     pending: usize,
 }
 
 enum Transport {
-    Buffered(ApplicationBio),
+    Buffered { ssl: Ssl, bio: ApplicationBio },
     Socket(SocketBio),
 }
 
 struct SocketBio {
-    fd: OwnedFd,
-    write: RefCell<Option<SocketWrite>>,
+    // Drop SSL before the staging buffer it can still reference.
     mode: SocketMode,
+    write: RefCell<Option<SocketWrite>>,
 }
 
 enum SocketMode {
     Native {
+        ssl: Ssl,
+        fd: OwnedFd,
         aborted: Cell<bool>,
     },
     #[cfg(target_os = "linux")]
-    Worker(Box<worker_bio::WorkerBio>),
+    Worker(worker_bio::WorkerSsl),
 }
 
 struct SocketSigpipeGuard {
@@ -535,7 +536,7 @@ pub fn get_min_proto_version(ctx: &SslContextRef) -> i32 {
 impl TlsServer {
     /// Gets the SSL object before splitting the connection.
     pub fn get_ssl(&self) -> &SslRef {
-        &self.inner.ssl
+        self.inner.get_ssl()
     }
 
     /// Creates a TLS handle from an owned OpenSSL `Ssl`.
@@ -571,8 +572,10 @@ impl TlsServer {
 
         Ok(TlsServer {
             inner: Box::new(TlsServerInner {
-                ssl,
-                transport: Transport::Buffered(ApplicationBio::new(server_io)),
+                transport: Transport::Buffered {
+                    ssl,
+                    bio: ApplicationBio::new(server_io),
+                },
                 state: Cell::new(TlsHandleState::HandshakeWantWrite),
             }),
         })
@@ -607,58 +610,42 @@ impl TlsServer {
         rustix::fs::fcntl_setfl(&socket, flags | rustix::fs::OFlags::NONBLOCK)
             .map_err(TlsServerError::Errno)?;
 
-        // BIO_NOCLOSE leaves the descriptor owned exclusively by OwnedFd.
-        let bio = NonNull::new(unsafe { ffi::BIO_new_socket(socket.as_raw_fd(), 0) })
-            .ok_or_else(|| TlsServerError::TlsError(get_ssl_error()))?;
-        #[cfg(target_os = "linux")]
-        let (bio, mode) = match worker_bio::WorkerDirections::from_flags(read_worker, write_worker)
-        {
-            Some(directions) => {
-                let (bio, worker) =
-                    worker_bio::WorkerBio::new(bio, socket.as_raw_fd(), directions)?;
-                (bio, SocketMode::Worker(worker))
-            }
-            None => (
-                bio,
-                SocketMode::Native {
-                    aborted: Cell::new(false),
-                },
-            ),
-        };
-        #[cfg(not(target_os = "linux"))]
-        let mode = {
-            let _ = (read_worker, write_worker);
-            SocketMode::Native {
-                aborted: Cell::new(false),
-            }
-        };
         if is_server {
             ssl.set_accept_state();
         } else {
             ssl.set_connect_state();
         }
+        const SSL_OP_ENABLE_KTLS: u64 = 1 << 3;
+        // SAFETY: ssl is live and exclusively owned, and the option is defined by OpenSSL 3.
+        unsafe { SSL_set_options(ssl.as_ptr(), SSL_OP_ENABLE_KTLS) };
+        // Handle control records before asking the runtime to wait for readability.
+        // SAFETY: ssl is live and SSL_CTRL_MODE takes a bit mask and no pointer.
         unsafe {
-            const SSL_OP_ENABLE_KTLS: u64 = 1 << 3;
-            SSL_set_options(ssl.as_ptr(), SSL_OP_ENABLE_KTLS);
-        }
-        unsafe {
-            // Handle control records before asking the runtime to wait for readability.
             ffi::SSL_ctrl(
                 ssl.as_ptr(),
                 ffi::SSL_CTRL_MODE,
                 ffi::SSL_MODE_AUTO_RETRY,
                 null_mut(),
-            );
-            ffi::SSL_set_bio(ssl.as_ptr(), bio.as_ptr(), bio.as_ptr());
-        }
+            )
+        };
 
+        #[cfg(target_os = "linux")]
+        let mode = match worker_bio::WorkerDirections::from_flags(read_worker, write_worker) {
+            Some(directions) => {
+                SocketMode::Worker(worker_bio::WorkerSsl::new(ssl, socket, directions)?)
+            }
+            None => native_socket_mode(ssl, socket)?,
+        };
+        #[cfg(not(target_os = "linux"))]
+        let mode = {
+            let _ = (read_worker, write_worker);
+            native_socket_mode(ssl, socket)?
+        };
         Ok(TlsServer {
             inner: Box::new(TlsServerInner {
-                ssl,
                 transport: Transport::Socket(SocketBio {
-                    fd: socket,
-                    write: RefCell::new(None),
                     mode,
+                    write: RefCell::new(None),
                 }),
                 state: Cell::new(TlsHandleState::Handshake),
             }),
@@ -675,6 +662,20 @@ impl TlsServer {
             TlsServerShared { inner },
         )
     }
+}
+
+fn native_socket_mode(ssl: Ssl, fd: OwnedFd) -> Result<SocketMode, TlsServerError> {
+    // SAFETY: fd is open and outlives SSL's BIO. BIO_NOCLOSE leaves ownership with fd.
+    let bio = unsafe { ffi::BIO_new_socket(fd.as_raw_fd(), 0) };
+    let bio = NonNull::new(bio).ok_or_else(|| TlsServerError::TlsError(get_ssl_error()))?;
+    // SAFETY: ssl is live and takes ownership of this newly allocated BIO.
+    // SSL_set_bio accepts the same BIO reference for read and write.
+    unsafe { ffi::SSL_set_bio(ssl.as_ptr(), bio.as_ptr(), bio.as_ptr()) };
+    Ok(SocketMode::Native {
+        ssl,
+        fd,
+        aborted: Cell::new(false),
+    })
 }
 
 macro_rules! impl_tls_server_methods {
@@ -783,13 +784,16 @@ impl_tls_server_methods!(TlsServerShared);
 impl TlsServerShared {
     /// Returns a copy of the negotiated ALPN protocol, if any.
     pub fn selected_alpn_protocol(&self) -> Option<Vec<u8>> {
-        self.inner.ssl.selected_alpn_protocol().map(<[u8]>::to_vec)
+        self.inner
+            .get_ssl()
+            .selected_alpn_protocol()
+            .map(<[u8]>::to_vec)
     }
 }
 
 impl TlsServerInner {
     fn call_ssl(&self, call: impl FnOnce(*mut ffi::SSL) -> c_int) -> (c_int, c_int, c_int) {
-        let ssl = self.ssl.as_ptr();
+        let ssl = self.get_ssl().as_ptr();
         unsafe { ffi::ERR_clear_error() };
         // A syscall failure need not set errno (for example, on older OpenSSL EOF paths).
         errno::set_errno(errno::Errno(0));
@@ -798,6 +802,7 @@ impl TlsServerInner {
             (result, ffi::SSL_ERROR_NONE, 0)
         } else {
             let os_error = errno::errno().0;
+            // SAFETY: result came from this SSL in the immediately preceding OpenSSL call.
             let error = unsafe { ffi::SSL_get_error(ssl, result) };
             (result, error, os_error)
         }
@@ -809,7 +814,7 @@ impl TlsServerInner {
             Transport::Socket(SocketBio {
                 mode: SocketMode::Worker(worker),
                 ..
-            }) => Some(worker),
+            }) => Some(worker.state()),
             _ => None,
         }
     }
@@ -869,12 +874,12 @@ impl TlsServerInner {
             return;
         };
         match &socket.mode {
-            SocketMode::Native { aborted } => {
+            SocketMode::Native { fd, aborted, .. } => {
                 aborted.set(true);
-                let _ = rustix::net::shutdown(&socket.fd, rustix::net::Shutdown::Both);
+                let _ = rustix::net::shutdown(fd, rustix::net::Shutdown::Both);
             }
             #[cfg(target_os = "linux")]
-            SocketMode::Worker(worker) => worker.abort(),
+            SocketMode::Worker(worker) => worker.state().abort(),
         }
     }
 
@@ -904,34 +909,38 @@ impl TlsServerInner {
 
     fn socket_bio_fd(&self) -> Option<&OwnedFd> {
         match &self.transport {
-            Transport::Socket(socket) => Some(&socket.fd),
-            Transport::Buffered(_) => None,
+            Transport::Socket(socket) => match &socket.mode {
+                SocketMode::Native { fd, .. } => Some(fd),
+                #[cfg(target_os = "linux")]
+                SocketMode::Worker(worker) => Some(worker.fd()),
+            },
+            Transport::Buffered { .. } => None,
         }
     }
 
     fn ktls_offload(&self) -> (bool, bool) {
-        if self.socket_bio_fd().is_none() {
+        let Transport::Socket(socket) = &self.transport else {
             return (false, false);
-        }
-        unsafe {
-            // BIO_get_ktls_send/recv are macros over these BIO_ctrl commands.
-            const BIO_CTRL_GET_KTLS_SEND: c_int = 73;
-            const BIO_CTRL_GET_KTLS_RECV: c_int = 76;
-            let ssl = self.ssl.as_ptr();
-            let tx = ffi::BIO_ctrl(
-                ffi::SSL_get_wbio(ssl),
-                BIO_CTRL_GET_KTLS_SEND,
-                0,
-                null_mut(),
-            );
-            let rx = ffi::BIO_ctrl(
-                ffi::SSL_get_rbio(ssl),
-                BIO_CTRL_GET_KTLS_RECV,
-                0,
-                null_mut(),
-            );
-            (tx > 0, rx > 0)
-        }
+        };
+        let ssl = match &socket.mode {
+            SocketMode::Native { ssl, .. } => ssl.as_ptr(),
+            #[cfg(target_os = "linux")]
+            SocketMode::Worker(worker) => return worker.offload(),
+        };
+        // BIO_get_ktls_send/recv are macros over these BIO_ctrl commands.
+        const BIO_CTRL_GET_KTLS_SEND: c_int = 73;
+        const BIO_CTRL_GET_KTLS_RECV: c_int = 76;
+        // SAFETY: ssl is live and owns its write BIO.
+        let write_bio = unsafe { ffi::SSL_get_wbio(ssl) };
+        // SAFETY: ssl is live and owns its read BIO.
+        let read_bio = unsafe { ffi::SSL_get_rbio(ssl) };
+        // SAFETY: a nonnull write BIO is live and the query takes no pointer.
+        let tx = !write_bio.is_null()
+            && unsafe { ffi::BIO_ctrl(write_bio, BIO_CTRL_GET_KTLS_SEND, 0, null_mut()) > 0 };
+        // SAFETY: a nonnull read BIO is live and the query takes no pointer.
+        let rx = !read_bio.is_null()
+            && unsafe { ffi::BIO_ctrl(read_bio, BIO_CTRL_GET_KTLS_RECV, 0, null_mut()) > 0 };
+        (tx, rx)
     }
 
     fn socket_error(&self) -> Option<Response> {
@@ -939,11 +948,12 @@ impl TlsServerInner {
             return None;
         };
         let aborted = match &socket.mode {
-            SocketMode::Native { aborted } => aborted.get(),
+            SocketMode::Native { aborted, .. } => aborted.get(),
             #[cfg(target_os = "linux")]
             SocketMode::Worker(worker) => {
-                worker.update_handshake(self.ssl.is_init_finished());
-                worker.is_aborted()
+                let state = worker.state();
+                state.update_handshake(worker.ssl().is_init_finished());
+                state.is_aborted()
             }
         };
         aborted.then_some(Response::Fail(TlsServerError::Errno(Errno::PIPE)))
@@ -951,7 +961,7 @@ impl TlsServerInner {
 
     fn application_bio(&self) -> Option<&ApplicationBio> {
         match &self.transport {
-            Transport::Buffered(bio) => Some(bio),
+            Transport::Buffered { bio, .. } => Some(bio),
             Transport::Socket(_) => None,
         }
     }
@@ -964,6 +974,7 @@ impl TlsServerInner {
             Ok(guard) => guard,
             Err(error) => return Response::Fail(error),
         };
+        // SAFETY: this live SSL owns its BIOs, and this handle drives it on one thread.
         let (result, error, os_error) = self.call_ssl(|ssl| unsafe { ffi::SSL_do_handshake(ssl) });
         if result == 1 {
             self.state.set(TlsHandleState::Started);
@@ -987,6 +998,17 @@ impl TlsServerInner {
                 }
             }
             TlsHandleState::Started => Response::Fail(TlsServerError::Errno(Errno::INVAL)),
+        }
+    }
+
+    fn get_ssl(&self) -> &SslRef {
+        match &self.transport {
+            Transport::Buffered { ssl, .. } => ssl,
+            Transport::Socket(socket) => match &socket.mode {
+                SocketMode::Native { ssl, .. } => ssl,
+                #[cfg(target_os = "linux")]
+                SocketMode::Worker(worker) => worker.ssl(),
+            },
         }
     }
 
@@ -1100,6 +1122,8 @@ impl TlsServerInner {
                 return Response::Fail(error);
             }
         };
+        // SAFETY: SSL is live and the buffer contains pending initialized bytes.
+        // The staging allocation stays live through retries and outlives SSL.
         let (result, error, os_error) = self.call_ssl(|ssl| unsafe {
             ffi::SSL_write(ssl, write.buffer.as_ptr().cast(), write.pending as c_int)
         });

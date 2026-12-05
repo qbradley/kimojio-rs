@@ -7,6 +7,7 @@
 //! the handshake, and only for directions that enable workers and use kTLS.
 //! The native BIO handles handshake I/O, directions that cannot use workers, and
 //! socket controls, including key installation.
+//! The OpenSSL adapter owns the C objects and limits callback buffers to each call.
 //!
 //! Each direction tracks one request from idle to requested, in flight, and
 //! complete. The callback asks OpenSSL to retry while the runtime performs the
@@ -21,30 +22,33 @@
 //! The BIO aborts the connection rather than permit a key change to overtake
 //! a pending request in the same direction.
 
-use super::{
-    ReceivedRecord, RecordType, RequestType, TlsServerError, WorkerWrite, ffi, get_ssl_error,
-};
+#![deny(unsafe_code)]
+
+#[allow(unsafe_code)]
+mod openssl_adapter;
+
+pub(super) use openssl_adapter::WorkerSsl;
+
+use super::{ReceivedRecord, RecordType, RequestType, WorkerWrite};
+use openssl_adapter::NativeBio;
 use rustix_uring::Errno;
 use std::cell::{Cell, RefCell};
-use std::os::fd::RawFd;
-use std::os::raw::{c_char, c_int, c_long, c_void};
-use std::ptr::{NonNull, null_mut};
+use std::os::raw::{c_int, c_long};
 
 const SET_KTLS: c_int = 72;
-const GET_KTLS_SEND: c_int = 73;
 const SET_TX_CTRL: c_int = 74;
-const CLEAR_TX_CTRL: c_int = 75;
-const GET_KTLS_RECV: c_int = 76;
-const RETRY_FLAGS: c_int = 0x0f;
-const RETRY_READ: c_int = 0x09;
-const RETRY_WRITE: c_int = 0x0a;
 const HEADER_LEN: usize = 5;
 const TAG_LEN: usize = 16;
-const BIO_TYPE_SOCKET: c_int = 5 | 0x0400 | 0x0100;
-const BIO_CTRL_DUP: c_int = 12;
 
-unsafe extern "C" {
-    fn BIO_test_flags(bio: *const ffi::BIO, flags: c_int) -> c_int;
+struct PlainRecord {
+    header: [u8; HEADER_LEN],
+    bytes: Vec<u8>,
+}
+
+enum Control {
+    Forward,
+    Return(c_long),
+    Reject(Errno),
 }
 
 enum Request<T, R> {
@@ -128,49 +132,19 @@ impl Workers {
 }
 
 pub(super) struct WorkerBio {
-    // The SSL object owns the wrapper BIO and must be freed before this object.
-    native: NonNull<ffi::BIO>,
-    method: NonNull<ffi::BIO_METHOD>,
-    fd: RawFd,
+    native: NativeBio,
     lifecycle: Cell<Lifecycle>,
     workers: Workers,
     request_type: Cell<RequestType>,
 }
 
 impl WorkerBio {
-    /// Takes ownership of the native BIO, including on failure. The returned
-    /// box must outlive the wrapper, and must not move out of its allocation.
-    pub(super) fn new(
-        native: NonNull<ffi::BIO>,
-        fd: RawFd,
-        directions: WorkerDirections,
-    ) -> Result<(NonNull<ffi::BIO>, Box<Self>), TlsServerError> {
-        unsafe {
-            // Preserve descriptor/socket discovery (for example SSL_get_fd).
-            let method = ffi::BIO_meth_new(BIO_TYPE_SOCKET, c"kimojio worker socket".as_ptr());
-            let Some(method) = NonNull::new(method) else {
-                ffi::BIO_free_all(native.as_ptr());
-                return Err(TlsServerError::TlsError(get_ssl_error()));
-            };
-            let mut state = Box::new(Self {
-                native,
-                method,
-                fd,
-                lifecycle: Cell::new(Lifecycle::Handshaking),
-                workers: Workers::new(directions),
-                request_type: Cell::new(RequestType::ApplicationData),
-            });
-            if ffi::BIO_meth_set_read__fixed_rust(method.as_ptr(), Some(read)) != 1
-                || ffi::BIO_meth_set_write__fixed_rust(method.as_ptr(), Some(write)) != 1
-                || ffi::BIO_meth_set_ctrl__fixed_rust(method.as_ptr(), Some(ctrl)) != 1
-            {
-                return Err(TlsServerError::TlsError(get_ssl_error()));
-            }
-            let wrapper = NonNull::new(ffi::BIO_new(method.as_ptr()))
-                .ok_or_else(|| TlsServerError::TlsError(get_ssl_error()))?;
-            ffi::BIO_set_data(wrapper.as_ptr(), (&mut *state as *mut Self).cast());
-            ffi::BIO_set_init(wrapper.as_ptr(), 1);
-            Ok((wrapper, state))
+    fn new(native: NativeBio, directions: WorkerDirections) -> Self {
+        Self {
+            native,
+            lifecycle: Cell::new(Lifecycle::Handshaking),
+            workers: Workers::new(directions),
+            request_type: Cell::new(RequestType::ApplicationData),
         }
     }
 
@@ -190,8 +164,7 @@ impl WorkerBio {
 
     pub(super) fn abort(&self) {
         if self.lifecycle.replace(Lifecycle::Aborted) != Lifecycle::Aborted {
-            // fd stays owned by the TLS handle, including during cancellation.
-            unsafe { libc::shutdown(self.fd, libc::SHUT_RDWR) };
+            self.native.abort();
         }
     }
 
@@ -290,17 +263,14 @@ impl WorkerBio {
         }
     }
 
-    fn offloaded(&self, command: c_int) -> bool {
-        self.lifecycle.get() == Lifecycle::Ready
-            && unsafe { ffi::BIO_ctrl(self.native.as_ptr(), command, 0, null_mut()) > 0 }
-    }
-
     pub(super) fn directions(&self) -> (bool, bool) {
         (self.use_write_worker(), self.use_read_worker())
     }
 
     fn use_read_worker(&self) -> bool {
-        self.workers.read().is_some() && self.offloaded(GET_KTLS_RECV)
+        self.workers.read().is_some()
+            && self.lifecycle.get() == Lifecycle::Ready
+            && self.native.receive_offloaded()
     }
 
     fn use_write_worker(&self) -> bool {
@@ -308,15 +278,14 @@ impl WorkerBio {
         // Keep handshake records on the native BIO so that write is not deferred.
         self.workers.write().is_some()
             && self.request_type.get() != RequestType::Explicit(RecordType::HANDSHAKE)
-            && self.offloaded(GET_KTLS_SEND)
+            && self.lifecycle.get() == Lifecycle::Ready
+            && self.native.send_offloaded()
     }
 
-    // OpenSSL may provide uninitialized allocation space. Only initialize the
-    // returned prefix; do not form a Rust byte slice over the caller's buffer.
-    unsafe fn read_record(&self, output: *mut u8, len: usize) -> Result<usize, Errno> {
+    fn read_record(&self, len: usize) -> Result<Option<PlainRecord>, Errno> {
         let mut state = self.workers.read().ok_or(Errno::INVAL)?.borrow_mut();
         let Receive::Active(read) = &mut *state else {
-            return Ok(0);
+            return Ok(None);
         };
         match read {
             Request::Idle => {
@@ -334,7 +303,7 @@ impl WorkerBio {
                 };
                 let ReceivedRecord::Record { bytes, record_type } = result? else {
                     *state = Receive::Eof;
-                    return Ok(0);
+                    return Ok(None);
                 };
                 if bytes.len() + HEADER_LEN > len {
                     self.abort();
@@ -347,15 +316,7 @@ impl WorkerBio {
                     (bytes.len() >> 8) as u8,
                     bytes.len() as u8,
                 ];
-                unsafe {
-                    std::ptr::copy_nonoverlapping(header.as_ptr(), output, HEADER_LEN);
-                    std::ptr::copy_nonoverlapping(
-                        bytes.as_ptr(),
-                        output.add(HEADER_LEN),
-                        bytes.len(),
-                    );
-                }
-                Ok(HEADER_LEN + bytes.len())
+                Ok(Some(PlainRecord { header, bytes }))
             }
         }
     }
@@ -390,178 +351,76 @@ impl WorkerBio {
                 };
                 if result.is_ok() && matches!(request_type, RequestType::Explicit(_)) {
                     self.request_type.set(RequestType::ApplicationData);
-                    unsafe {
-                        ffi::BIO_ctrl(self.native.as_ptr(), CLEAR_TX_CTRL, 0, null_mut());
-                    }
+                    self.native.clear_tx_control();
                 }
                 result
             }
         }
     }
-}
-
-impl Drop for WorkerBio {
-    fn drop(&mut self) {
-        unsafe {
-            ffi::BIO_free_all(self.native.as_ptr());
-            ffi::BIO_meth_free(self.method.as_ptr());
-        }
+    fn did_native_write(&self) {
+        self.request_type.set(RequestType::ApplicationData);
     }
-}
 
-// SSL invokes these callbacks synchronously on the sole TLS owner. The stable
-// boxed state and native BIO outlive SSL, and callbacks never keep its buffers.
-unsafe fn state<'a>(bio: *mut ffi::BIO) -> Option<&'a WorkerBio> {
-    unsafe { ffi::BIO_get_data(bio).cast::<WorkerBio>().as_ref() }
-}
-
-unsafe fn result(bio: *mut ffi::BIO, value: Result<usize, Errno>, retry: c_int) -> c_int {
-    unsafe {
-        ffi::BIO_clear_flags(bio, RETRY_FLAGS);
-        match value {
-            Ok(amount) => {
-                *libc::__errno_location() = 0;
-                amount as c_int
-            }
-            Err(error) => {
-                *libc::__errno_location() = error.raw_os_error();
-                if matches!(error, Errno::AGAIN | Errno::INTR) {
-                    ffi::BIO_set_flags(bio, retry);
-                }
-                -1
-            }
-        }
-    }
-}
-
-unsafe fn copy_retry_flags(bio: *mut ffi::BIO, native: *mut ffi::BIO) {
-    unsafe {
-        let errno = *libc::__errno_location();
-        ffi::BIO_clear_flags(bio, RETRY_FLAGS);
-        ffi::BIO_set_flags(bio, BIO_test_flags(native, RETRY_FLAGS));
-        *libc::__errno_location() = errno;
-    }
-}
-
-unsafe extern "C" fn read(bio: *mut ffi::BIO, output: *mut c_char, len: c_int) -> c_int {
-    unsafe {
-        let Some(state) = state(bio) else {
-            return result(bio, Err(Errno::INVAL), RETRY_READ);
-        };
-        if state.is_aborted() {
-            return result(bio, Err(Errno::PIPE), RETRY_READ);
-        }
-        if state.use_read_worker() {
-            if output.is_null() || len <= 0 {
-                return result(bio, Ok(0), RETRY_READ);
-            }
-            return result(
-                bio,
-                state.read_record(output.cast(), len as usize),
-                RETRY_READ,
-            );
-        }
-        let ret = ffi::BIO_read(state.native.as_ptr(), output.cast(), len);
-        copy_retry_flags(bio, state.native.as_ptr());
-        ret
-    }
-}
-
-unsafe extern "C" fn write(bio: *mut ffi::BIO, input: *const c_char, len: c_int) -> c_int {
-    unsafe {
-        let Some(state) = state(bio) else {
-            return result(bio, Err(Errno::INVAL), RETRY_WRITE);
-        };
-        if state.is_aborted() {
-            return result(bio, Err(Errno::PIPE), RETRY_WRITE);
-        }
-        if state.use_write_worker() {
-            if input.is_null() || len <= 0 {
-                return result(bio, Ok(0), RETRY_WRITE);
-            }
-            return result(
-                bio,
-                state.write_record(std::slice::from_raw_parts(input.cast(), len as usize)),
-                RETRY_WRITE,
-            );
-        }
-        let ret = ffi::BIO_write(state.native.as_ptr(), input.cast(), len);
-        copy_retry_flags(bio, state.native.as_ptr());
-        if ret > 0 {
-            state.request_type.set(RequestType::ApplicationData);
-        }
-        ret
-    }
-}
-
-unsafe extern "C" fn ctrl(
-    bio: *mut ffi::BIO,
-    command: c_int,
-    num: c_long,
-    ptr: *mut c_void,
-) -> c_long {
-    unsafe {
+    fn control(&self, command: c_int, num: c_long) -> Control {
         // A duplicate cannot share this connection's request ownership.
-        if command == BIO_CTRL_DUP {
-            return 0;
+        if command == openssl_adapter::BIO_CTRL_DUP {
+            return Control::Return(0);
         }
-        let Some(state) = state(bio) else {
-            return 0;
-        };
         if command == SET_KTLS {
             let pending = if num != 0 {
-                state.write_pending()
+                self.write_pending()
             } else {
-                state.read_pending()
+                self.read_pending()
             };
-            if pending || state.is_aborted() {
+            if pending || self.is_aborted() {
                 // Installing new keys before a queued operation completes can
                 // encrypt/decrypt that operation with the wrong record epoch.
-                state.abort();
-                result(bio, Err(Errno::INVAL), RETRY_WRITE);
-                return 0;
+                self.abort();
+                return Control::Reject(Errno::INVAL);
             }
         }
-        if command == SET_TX_CTRL || command == CLEAR_TX_CTRL {
+        if command == SET_TX_CTRL || command == openssl_adapter::CLEAR_TX_CTRL {
             let next = if command == SET_TX_CTRL {
                 let Ok(byte) = u8::try_from(num) else {
-                    result(bio, Err(Errno::INVAL), RETRY_WRITE);
-                    return 0;
+                    return Control::Reject(Errno::INVAL);
                 };
                 RequestType::Explicit(RecordType::from_byte(byte))
             } else {
                 RequestType::ApplicationData
             };
-            if state.write_pending() && next != state.request_type.get() {
-                state.abort();
-                result(bio, Err(Errno::INVAL), RETRY_WRITE);
-                return 0;
+            if self.write_pending() && next != self.request_type.get() {
+                self.abort();
+                return Control::Reject(Errno::INVAL);
             }
-            state.request_type.set(next);
+            self.request_type.set(next);
         }
-        if command == ffi::BIO_CTRL_EOF && state.read_eof() {
-            return 1;
+        if command == openssl_adapter::BIO_CTRL_EOF && self.read_eof() {
+            return Control::Return(1);
         }
-        let ret = ffi::BIO_ctrl(state.native.as_ptr(), command, num, ptr);
-        copy_retry_flags(bio, state.native.as_ptr());
-        ret
+        Control::Forward
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use openssl::ssl::{Ssl, SslContext, SslMethod};
+    use openssl_adapter::last_errno;
     use std::os::fd::AsRawFd;
     use std::os::unix::net::UnixStream;
 
     fn read_record(state: &WorkerBio, output: &mut [u8]) -> Result<usize, Errno> {
-        unsafe { state.read_record(output.as_mut_ptr(), output.len()) }
+        let Some(record) = state.read_record(output.len())? else {
+            return Ok(0);
+        };
+        let (header, bytes) = output.split_at_mut(HEADER_LEN);
+        header.copy_from_slice(&record.header);
+        bytes[..record.bytes.len()].copy_from_slice(&record.bytes);
+        Ok(HEADER_LEN + record.bytes.len())
     }
 
     struct Fixture {
-        bio: NonNull<ffi::BIO>,
-        state: Box<WorkerBio>,
-        _socket: UnixStream,
+        ssl: WorkerSsl,
         _peer: UnixStream,
     }
 
@@ -569,29 +428,21 @@ mod tests {
         fn new() -> Self {
             let (socket, peer) = UnixStream::pair().unwrap();
             socket.set_nonblocking(true).unwrap();
-            let native =
-                NonNull::new(unsafe { ffi::BIO_new_socket(socket.as_raw_fd(), 0) }).unwrap();
-            let (bio, state) =
-                WorkerBio::new(native, socket.as_raw_fd(), WorkerDirections::Both).unwrap();
-            Self {
-                bio,
-                state,
-                _socket: socket,
-                _peer: peer,
-            }
+            let context = SslContext::builder(SslMethod::tls()).unwrap().build();
+            let ssl = Ssl::new(&context).unwrap();
+            let ssl = WorkerSsl::new(ssl, socket.into(), WorkerDirections::Both).unwrap();
+            Self { ssl, _peer: peer }
         }
-    }
 
-    impl Drop for Fixture {
-        fn drop(&mut self) {
-            unsafe { ffi::BIO_free_all(self.bio.as_ptr()) };
+        fn state(&self) -> &WorkerBio {
+            self.ssl.state()
         }
     }
 
     #[test]
     fn read_claim_is_unique_and_synthesizes_record_header() {
         let fixture = Fixture::new();
-        let state = &fixture.state;
+        let state = fixture.state();
         let mut output = [0; 128];
         assert_eq!(read_record(state, &mut output), Err(Errno::AGAIN));
         assert_eq!(state.take_read(), Some(107));
@@ -608,10 +459,7 @@ mod tests {
         assert_eq!(state.take_read(), Some(107));
         state.finish_read(Ok(ReceivedRecord::Eof));
         assert_eq!(read_record(state, &mut output), Ok(0));
-        assert_eq!(
-            unsafe { ffi::BIO_ctrl(fixture.bio.as_ptr(), ffi::BIO_CTRL_EOF, 0, null_mut()) },
-            1
-        );
+        assert_eq!(fixture.ssl.test_ctrl(openssl_adapter::BIO_CTRL_EOF, 0), 1);
         assert_eq!(read_record(state, &mut output), Ok(0));
         assert_eq!(state.take_read(), None);
         assert_eq!(state.write_record(b"reply"), Err(Errno::AGAIN));
@@ -623,7 +471,7 @@ mod tests {
     #[test]
     fn read_errors_and_invalid_completions_are_not_lost() {
         let fixture = Fixture::new();
-        let state = &fixture.state;
+        let state = fixture.state();
         assert_eq!(read_record(state, &mut [0; 20]), Err(Errno::INVAL));
         assert_eq!(state.take_read(), None);
         assert_eq!(read_record(state, &mut [0; 64]), Err(Errno::AGAIN));
@@ -643,7 +491,7 @@ mod tests {
     #[test]
     fn write_owns_identity_and_handles_partial_application_completion() {
         let fixture = Fixture::new();
-        let state = &fixture.state;
+        let state = fixture.state();
         let input = b"plaintext".to_vec();
         assert_eq!(state.write_record(&input), Err(Errno::AGAIN));
         drop(input);
@@ -664,7 +512,7 @@ mod tests {
     fn incompatible_write_cannot_consume_a_completion() {
         for complete in [false, true] {
             let fixture = Fixture::new();
-            let state = &fixture.state;
+            let state = fixture.state();
             assert_eq!(state.write_record(b"one"), Err(Errno::AGAIN));
             state.take_write().unwrap();
             if complete {
@@ -678,8 +526,8 @@ mod tests {
     #[test]
     fn control_intent_is_preserved_and_cannot_overtake_a_write() {
         let fixture = Fixture::new();
-        let state = &fixture.state;
-        unsafe { ffi::BIO_ctrl(fixture.bio.as_ptr(), SET_TX_CTRL, 21, null_mut()) };
+        let state = fixture.state();
+        fixture.ssl.test_ctrl(SET_TX_CTRL, 21);
         assert_eq!(state.write_record(&[1, 0]), Err(Errno::AGAIN));
         assert_eq!(
             state.take_write().unwrap().request_type,
@@ -691,7 +539,7 @@ mod tests {
 
         assert_eq!(state.write_record(b"data"), Err(Errno::AGAIN));
         state.take_write().unwrap();
-        unsafe { ffi::BIO_ctrl(fixture.bio.as_ptr(), SET_TX_CTRL, 21, null_mut()) };
+        fixture.ssl.test_ctrl(SET_TX_CTRL, 21);
         assert!(state.is_aborted());
         assert!(state.take_write().is_none());
     }
@@ -700,22 +548,12 @@ mod tests {
     fn explicit_application_record_is_not_an_ordinary_send() {
         let fixture = Fixture::new();
         let type_number = c_long::from(RecordType::APPLICATION_DATA.as_byte());
+        assert_eq!(fixture.ssl.test_ctrl(SET_TX_CTRL, type_number + 256), 0);
+        assert_eq!(last_errno(), libc::EINVAL);
+        fixture.ssl.test_ctrl(SET_TX_CTRL, type_number);
+        assert_eq!(fixture.state().write_record(b"data"), Err(Errno::AGAIN));
         assert_eq!(
-            unsafe {
-                ffi::BIO_ctrl(
-                    fixture.bio.as_ptr(),
-                    SET_TX_CTRL,
-                    type_number + 256,
-                    null_mut(),
-                )
-            },
-            0
-        );
-        assert_eq!(unsafe { *libc::__errno_location() }, libc::EINVAL);
-        unsafe { ffi::BIO_ctrl(fixture.bio.as_ptr(), SET_TX_CTRL, type_number, null_mut()) };
-        assert_eq!(fixture.state.write_record(b"data"), Err(Errno::AGAIN));
-        assert_eq!(
-            fixture.state.take_write().unwrap().request_type,
+            fixture.state().take_write().unwrap().request_type,
             RequestType::Explicit(RecordType::APPLICATION_DATA)
         );
     }
@@ -723,88 +561,63 @@ mod tests {
     #[test]
     fn unsolicited_and_partial_control_completions_abort() {
         let fixture = Fixture::new();
-        fixture.state.finish_write(Ok(1));
-        assert!(fixture.state.is_aborted());
+        fixture.state().finish_write(Ok(1));
+        assert!(fixture.state().is_aborted());
         let fixture = Fixture::new();
-        fixture.state.finish_read(Err(Errno::AGAIN));
-        assert!(fixture.state.is_aborted());
+        fixture.state().finish_read(Err(Errno::AGAIN));
+        assert!(fixture.state().is_aborted());
         let fixture = Fixture::new();
         fixture
-            .state
+            .state()
             .request_type
             .set(RequestType::Explicit(RecordType::ALERT));
-        assert_eq!(fixture.state.write_record(&[1, 0]), Err(Errno::AGAIN));
-        fixture.state.take_write().unwrap();
-        fixture.state.finish_write(Ok(1));
-        assert!(fixture.state.is_aborted());
+        assert_eq!(fixture.state().write_record(&[1, 0]), Err(Errno::AGAIN));
+        fixture.state().take_write().unwrap();
+        fixture.state().finish_write(Ok(1));
+        assert!(fixture.state().is_aborted());
     }
 
     #[test]
     fn native_fallback_preserves_errno_retry_and_controls() {
         let mut fixture = Fixture::new();
         for ready in [false, true] {
-            fixture.state.update_handshake(ready);
-            assert_eq!(
-                unsafe { ffi::BIO_read(fixture.bio.as_ptr(), [0u8; 64].as_mut_ptr().cast(), 64) },
-                -1
-            );
-            assert_eq!(unsafe { *libc::__errno_location() }, libc::EAGAIN);
-            assert_eq!(
-                unsafe { BIO_test_flags(fixture.bio.as_ptr(), RETRY_FLAGS) },
-                RETRY_READ
-            );
-            assert_eq!(fixture.state.take_read(), None);
+            fixture.state().update_handshake(ready);
+            assert_eq!(fixture.ssl.test_read(), -1);
+            assert_eq!(last_errno(), libc::EAGAIN);
+            assert!(fixture.ssl.test_read_needs_retry());
+            assert_eq!(fixture.state().take_read(), None);
         }
         assert_eq!(
-            unsafe {
-                ffi::BIO_ctrl(
-                    fixture.bio.as_ptr(),
-                    105, /* BIO_C_GET_FD */
-                    0,
-                    null_mut(),
-                )
-            },
-            fixture._socket.as_raw_fd() as c_long
+            fixture.ssl.test_ctrl(105, 0), // BIO_C_GET_FD
+            fixture.ssl.fd().as_raw_fd() as c_long
         );
-        assert_eq!(
-            unsafe { ffi::BIO_write(fixture.bio.as_ptr(), b"x".as_ptr().cast(), 1) },
-            1
-        );
+        assert_eq!(fixture.ssl.test_write(b"x"), 1);
         let mut byte = [0];
         std::io::Read::read_exact(&mut fixture._peer, &mut byte).unwrap();
         assert_eq!(byte, *b"x");
-        assert!(fixture.state.take_write().is_none());
+        assert!(fixture.state().take_write().is_none());
     }
 
     #[test]
     fn empty_record_initializes_header_without_reporting_eof() {
         let fixture = Fixture::new();
-        let mut output = [std::mem::MaybeUninit::<u8>::uninit(); 64];
-        let pointer = output.as_mut_ptr().cast();
-        unsafe {
-            assert_eq!(
-                fixture.state.read_record(pointer, output.len()),
-                Err(Errno::AGAIN)
-            );
-            fixture.state.take_read().unwrap();
-            fixture.state.finish_read(Ok(ReceivedRecord::Record {
-                bytes: Vec::new(),
-                record_type: RecordType::APPLICATION_DATA,
-            }));
-            assert_eq!(fixture.state.read_record(pointer, output.len()), Ok(5));
-            assert_eq!(
-                std::slice::from_raw_parts(pointer, 5),
-                b"\x17\x03\x03\x00\x00"
-            );
-        }
-        assert!(!fixture.state.read_eof());
-        assert!(!fixture.state.is_aborted());
+        let state = fixture.state();
+        let mut output = [0; 64];
+        assert_eq!(read_record(state, &mut output), Err(Errno::AGAIN));
+        state.take_read().unwrap();
+        state.finish_read(Ok(ReceivedRecord::Record {
+            bytes: Vec::new(),
+            record_type: RecordType::APPLICATION_DATA,
+        }));
+        assert_eq!(read_record(state, &mut output), Ok(5));
+        assert_eq!(&output[..5], b"\x17\x03\x03\x00\x00");
+        assert!(!state.read_eof());
+        assert!(!state.is_aborted());
     }
 
     #[test]
     fn claims_finish_or_abort_only_their_issuing_bio() {
         use crate::TlsServer;
-        use openssl::ssl::{Ssl, SslContext, SslMethod};
 
         let context = SslContext::builder(SslMethod::tls()).unwrap().build();
         let connection = || {
@@ -832,23 +645,26 @@ mod tests {
     }
 
     #[test]
+    fn worker_socket_stays_open_until_last_split_handle_drops() {
+        let context = SslContext::builder(SslMethod::tls()).unwrap().build();
+        let (socket, mut peer) = UnixStream::pair().unwrap();
+        let ssl = Ssl::new(&context).unwrap();
+        let tls =
+            crate::TlsServer::from_worker_socket(ssl, socket.into(), false, true, true).unwrap();
+        let (read, write) = tls.split();
+        drop(read);
+        assert!(rustix::fs::fcntl_getfl(write.socket_bio_fd().unwrap()).is_ok());
+        drop(write);
+        peer.set_nonblocking(true).unwrap();
+        assert_eq!(std::io::Read::read(&mut peer, &mut [0]).unwrap(), 0);
+    }
+
+    #[test]
     fn duplication_is_rejected_and_uninitialized_bio_is_safe() {
-        unsafe extern "C" {
-            fn BIO_dup_chain(bio: *mut ffi::BIO) -> *mut ffi::BIO;
-        }
         let fixture = Fixture::new();
-        unsafe {
-            assert!(BIO_dup_chain(fixture.bio.as_ptr()).is_null());
-            let empty = ffi::BIO_new(fixture.state.method.as_ptr());
-            assert!(!empty.is_null());
-            // Exercise the callbacks directly as BIO_read normally rejects an
-            // uninitialized BIO before invoking its method.
-            assert_eq!(read(empty, [0u8; 64].as_mut_ptr().cast(), 64), -1);
-            assert_eq!(write(empty, b"x".as_ptr().cast(), 1), -1);
-            assert_eq!(ctrl(empty, ffi::BIO_CTRL_FLUSH, 0, null_mut()), 0);
-            ffi::BIO_free_all(empty);
-        }
-        assert!(!fixture.state.is_aborted());
+        assert!(fixture.ssl.rejects_duplication());
+        assert_eq!(fixture.ssl.empty_callback_results(), (-1, -1, 0));
+        assert!(!fixture.state().is_aborted());
     }
 
     #[test]
@@ -856,32 +672,24 @@ mod tests {
         for transmit in [false, true] {
             for in_flight in [false, true] {
                 let fixture = Fixture::new();
+                let state = fixture.state();
                 if transmit {
-                    assert_eq!(fixture.state.write_record(b"old key"), Err(Errno::AGAIN));
+                    assert_eq!(state.write_record(b"old key"), Err(Errno::AGAIN));
                     if in_flight {
-                        fixture.state.take_write().unwrap();
+                        state.take_write().unwrap();
                     }
                 } else {
-                    assert_eq!(read_record(&fixture.state, &mut [0; 64]), Err(Errno::AGAIN));
+                    assert_eq!(read_record(state, &mut [0; 64]), Err(Errno::AGAIN));
                     if in_flight {
-                        fixture.state.take_read().unwrap();
+                        state.take_read().unwrap();
                     }
                 }
-                // A null crypto-info pointer is safe here only because the
-                // wrapper must reject the control before reaching native BIO.
-                assert_eq!(
-                    unsafe {
-                        ffi::BIO_ctrl(
-                            fixture.bio.as_ptr(),
-                            SET_KTLS,
-                            c_long::from(transmit),
-                            null_mut(),
-                        )
-                    },
-                    0
-                );
-                assert!(fixture.state.is_aborted());
-                assert_eq!(fixture.state.directions(), (false, false));
+                assert!(matches!(
+                    state.control(SET_KTLS, c_long::from(transmit)),
+                    Control::Reject(Errno::INVAL)
+                ));
+                assert!(state.is_aborted());
+                assert_eq!(state.directions(), (false, false));
             }
         }
     }
@@ -889,14 +697,11 @@ mod tests {
     #[test]
     fn handshake_refresh_does_not_revive_aborted_bio() {
         let fixture = Fixture::new();
-        fixture.state.abort();
+        fixture.state().abort();
         for finished in [true, false] {
-            fixture.state.update_handshake(finished);
-            assert_eq!(
-                unsafe { ffi::BIO_read(fixture.bio.as_ptr(), [0u8; 64].as_mut_ptr().cast(), 64) },
-                -1
-            );
-            assert_eq!(unsafe { *libc::__errno_location() }, libc::EPIPE);
+            fixture.state().update_handshake(finished);
+            assert_eq!(fixture.ssl.test_read(), -1);
+            assert_eq!(last_errno(), libc::EPIPE);
         }
     }
 }
