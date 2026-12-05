@@ -2,7 +2,7 @@
 // Licensed under the MIT License.
 use std::ffi::CStr;
 use std::marker::PhantomData;
-use std::os::fd::{AsRawFd, OwnedFd};
+use std::os::fd::OwnedFd;
 use std::os::raw::{c_char, c_int, c_ulong};
 use std::ptr::{NonNull, null_mut};
 use std::{
@@ -18,7 +18,13 @@ use openssl::{
 };
 use openssl_sys as ffi;
 use rustix_uring::Errno;
+use socket_sigpipe::SocketSigpipeGuard;
 
+#[cfg(target_os = "linux")]
+#[doc(hidden)]
+pub mod record_control;
+mod socket_sigpipe;
+mod ssl_ffi;
 #[cfg(target_os = "linux")]
 mod worker_bio;
 #[cfg(all(test, target_os = "linux"))]
@@ -111,10 +117,6 @@ const SSL_ERROR_WANT_ASYNC: c_int = 9;
 const SSL_ERROR_WANT_ASYNC_JOB: c_int = 10;
 const SSL_ERROR_WANT_CLIENT_HELLO_CB: c_int = 11;
 const SSL_ERROR_WANT_RETRY_VERIFY: c_int = 12;
-
-unsafe extern "C" {
-    fn SSL_set_options(ssl: *mut ffi::SSL, options: u64) -> u64;
-}
 
 #[allow(non_camel_case_types)]
 #[derive(Debug)]
@@ -229,70 +231,12 @@ struct SocketBio {
 
 enum SocketMode {
     Native {
-        ssl: Ssl,
-        fd: OwnedFd,
+        socket: ssl_ffi::NativeSocket,
         aborted: Cell<bool>,
     },
     #[cfg(target_os = "linux")]
     Worker(worker_bio::WorkerSsl),
 }
-
-struct SocketSigpipeGuard {
-    old_mask: libc::sigset_t,
-    consume: bool,
-}
-
-impl SocketSigpipeGuard {
-    fn new() -> Result<Self, TlsServerError> {
-        unsafe {
-            let mut mask = std::mem::zeroed();
-            let mut old_mask = std::mem::zeroed();
-            libc::sigemptyset(&mut mask);
-            libc::sigaddset(&mut mask, libc::SIGPIPE);
-            let error = libc::pthread_sigmask(libc::SIG_BLOCK, &mask, &mut old_mask);
-            if error != 0 {
-                return Err(TlsServerError::Errno(Errno::from_raw_os_error(error)));
-            }
-            let mut pending = std::mem::zeroed();
-            if libc::sigpending(&mut pending) != 0 {
-                let error = Errno::from_io_error(&std::io::Error::last_os_error()).unwrap();
-                libc::pthread_sigmask(libc::SIG_SETMASK, &old_mask, null_mut());
-                return Err(TlsServerError::Errno(error));
-            }
-            Ok(Self {
-                consume: libc::sigismember(&old_mask, libc::SIGPIPE) == 0
-                    && libc::sigismember(&pending, libc::SIGPIPE) == 0,
-                old_mask,
-            })
-        }
-    }
-}
-
-impl Drop for SocketSigpipeGuard {
-    fn drop(&mut self) {
-        unsafe {
-            if self.consume {
-                let mut mask = std::mem::zeroed();
-                libc::sigemptyset(&mut mask);
-                libc::sigaddset(&mut mask, libc::SIGPIPE);
-                let timeout = libc::timespec {
-                    tv_sec: 0,
-                    tv_nsec: 0,
-                };
-                while libc::sigtimedwait(&mask, null_mut(), &timeout) < 0
-                    && std::io::Error::last_os_error().raw_os_error() == Some(libc::EINTR)
-                {
-                }
-            }
-            libc::pthread_sigmask(libc::SIG_SETMASK, &self.old_mask, null_mut());
-        }
-    }
-}
-
-// SAFETY: TlsServerInner owns an SSL/BIO pair and is only Send through the
-// unique TlsServer owner. Shared split handles use Rc<TlsServerInner> and remain
-// !Send, so OpenSSL state cannot be accessed concurrently across threads.
-unsafe impl Send for TlsServerInner {}
 
 #[derive(Clone, Copy)]
 enum TlsHandleState {
@@ -343,7 +287,7 @@ fn ssl_error_response(error: c_int, os_error: c_int) -> Response {
     }
 }
 
-fn ssl_io_response(result: c_int, ssl_error: c_int, os_error: c_int) -> Response {
+fn ssl_io_response_from_error(result: c_int, ssl_error: c_int, os_error: c_int) -> Response {
     if result > 0 {
         Response::Success(result as usize)
     } else {
@@ -360,6 +304,13 @@ struct ApplicationBio {
     in_write_callback: Cell<bool>,
     in_read_callback: Cell<bool>,
 }
+
+// SAFETY: ApplicationBio owns its reference to the application end of the
+// BIO pair. The SSL end moves with it in the unique TlsServer. Leases borrow
+// the owner, and shared handles use Rc, so neither end can be used from two
+// threads at once.
+#[deny(clippy::undocumented_unsafe_blocks)]
+unsafe impl Send for ApplicationBio {}
 
 impl ApplicationBio {
     fn new(bio: NonNull<ffi::BIO>) -> Self {
@@ -615,19 +566,7 @@ impl TlsServer {
         } else {
             ssl.set_connect_state();
         }
-        const SSL_OP_ENABLE_KTLS: u64 = 1 << 3;
-        // SAFETY: ssl is live and exclusively owned, and the option is defined by OpenSSL 3.
-        unsafe { SSL_set_options(ssl.as_ptr(), SSL_OP_ENABLE_KTLS) };
-        // Handle control records before asking the runtime to wait for readability.
-        // SAFETY: ssl is live and SSL_CTRL_MODE takes a bit mask and no pointer.
-        unsafe {
-            ffi::SSL_ctrl(
-                ssl.as_ptr(),
-                ffi::SSL_CTRL_MODE,
-                ffi::SSL_MODE_AUTO_RETRY,
-                null_mut(),
-            )
-        };
+        ssl_ffi::configure_socket(&mut ssl);
 
         #[cfg(target_os = "linux")]
         let mode = match worker_bio::WorkerDirections::from_flags(read_worker, write_worker) {
@@ -665,15 +604,8 @@ impl TlsServer {
 }
 
 fn native_socket_mode(ssl: Ssl, fd: OwnedFd) -> Result<SocketMode, TlsServerError> {
-    // SAFETY: fd is open and outlives SSL's BIO. BIO_NOCLOSE leaves ownership with fd.
-    let bio = unsafe { ffi::BIO_new_socket(fd.as_raw_fd(), 0) };
-    let bio = NonNull::new(bio).ok_or_else(|| TlsServerError::TlsError(get_ssl_error()))?;
-    // SAFETY: ssl is live and takes ownership of this newly allocated BIO.
-    // SSL_set_bio accepts the same BIO reference for read and write.
-    unsafe { ffi::SSL_set_bio(ssl.as_ptr(), bio.as_ptr(), bio.as_ptr()) };
     Ok(SocketMode::Native {
-        ssl,
-        fd,
+        socket: ssl_ffi::NativeSocket::new(ssl, fd)?,
         aborted: Cell::new(false),
     })
 }
@@ -792,22 +724,6 @@ impl TlsServerShared {
 }
 
 impl TlsServerInner {
-    fn call_ssl(&self, call: impl FnOnce(*mut ffi::SSL) -> c_int) -> (c_int, c_int, c_int) {
-        let ssl = self.get_ssl().as_ptr();
-        unsafe { ffi::ERR_clear_error() };
-        // A syscall failure need not set errno (for example, on older OpenSSL EOF paths).
-        errno::set_errno(errno::Errno(0));
-        let result = call(ssl);
-        if result > 0 {
-            (result, ffi::SSL_ERROR_NONE, 0)
-        } else {
-            let os_error = errno::errno().0;
-            // SAFETY: result came from this SSL in the immediately preceding OpenSSL call.
-            let error = unsafe { ffi::SSL_get_error(ssl, result) };
-            (result, error, os_error)
-        }
-    }
-
     #[cfg(target_os = "linux")]
     fn worker(&self) -> Option<&worker_bio::WorkerBio> {
         match &self.transport {
@@ -874,9 +790,9 @@ impl TlsServerInner {
             return;
         };
         match &socket.mode {
-            SocketMode::Native { fd, aborted, .. } => {
+            SocketMode::Native { socket, aborted } => {
                 aborted.set(true);
-                let _ = rustix::net::shutdown(fd, rustix::net::Shutdown::Both);
+                let _ = rustix::net::shutdown(socket.fd(), rustix::net::Shutdown::Both);
             }
             #[cfg(target_os = "linux")]
             SocketMode::Worker(worker) => worker.state().abort(),
@@ -910,7 +826,7 @@ impl TlsServerInner {
     fn socket_bio_fd(&self) -> Option<&OwnedFd> {
         match &self.transport {
             Transport::Socket(socket) => match &socket.mode {
-                SocketMode::Native { fd, .. } => Some(fd),
+                SocketMode::Native { socket, .. } => Some(socket.fd()),
                 #[cfg(target_os = "linux")]
                 SocketMode::Worker(worker) => Some(worker.fd()),
             },
@@ -922,25 +838,11 @@ impl TlsServerInner {
         let Transport::Socket(socket) = &self.transport else {
             return (false, false);
         };
-        let ssl = match &socket.mode {
-            SocketMode::Native { ssl, .. } => ssl.as_ptr(),
+        match &socket.mode {
+            SocketMode::Native { socket, .. } => socket.offload(),
             #[cfg(target_os = "linux")]
-            SocketMode::Worker(worker) => return worker.offload(),
-        };
-        // BIO_get_ktls_send/recv are macros over these BIO_ctrl commands.
-        const BIO_CTRL_GET_KTLS_SEND: c_int = 73;
-        const BIO_CTRL_GET_KTLS_RECV: c_int = 76;
-        // SAFETY: ssl is live and owns its write BIO.
-        let write_bio = unsafe { ffi::SSL_get_wbio(ssl) };
-        // SAFETY: ssl is live and owns its read BIO.
-        let read_bio = unsafe { ffi::SSL_get_rbio(ssl) };
-        // SAFETY: a nonnull write BIO is live and the query takes no pointer.
-        let tx = !write_bio.is_null()
-            && unsafe { ffi::BIO_ctrl(write_bio, BIO_CTRL_GET_KTLS_SEND, 0, null_mut()) > 0 };
-        // SAFETY: a nonnull read BIO is live and the query takes no pointer.
-        let rx = !read_bio.is_null()
-            && unsafe { ffi::BIO_ctrl(read_bio, BIO_CTRL_GET_KTLS_RECV, 0, null_mut()) > 0 };
-        (tx, rx)
+            SocketMode::Worker(worker) => worker.offload(),
+        }
     }
 
     fn socket_error(&self) -> Option<Response> {
@@ -974,13 +876,10 @@ impl TlsServerInner {
             Ok(guard) => guard,
             Err(error) => return Response::Fail(error),
         };
-        // SAFETY: this live SSL owns its BIOs, and this handle drives it on one thread.
-        let (result, error, os_error) = self.call_ssl(|ssl| unsafe { ffi::SSL_do_handshake(ssl) });
-        if result == 1 {
+        let Err((error, os_error)) = self.ssl_handshake() else {
             self.state.set(TlsHandleState::Started);
             return Response::Success(0);
-        }
-
+        };
         if matches!(self.transport, Transport::Socket(_)) {
             return ssl_error_response(error, os_error);
         }
@@ -1005,7 +904,7 @@ impl TlsServerInner {
         match &self.transport {
             Transport::Buffered { ssl, .. } => ssl,
             Transport::Socket(socket) => match &socket.mode {
-                SocketMode::Native { ssl, .. } => ssl,
+                SocketMode::Native { socket, .. } => socket.ssl(),
                 #[cfg(target_os = "linux")]
                 SocketMode::Worker(worker) => worker.ssl(),
             },
@@ -1020,23 +919,19 @@ impl TlsServerInner {
             Ok(guard) => guard,
             Err(error) => return Response::Fail(error),
         };
-        let (result, error, os_error) = self.call_ssl(|ssl| unsafe { ffi::SSL_shutdown(ssl) });
-        if result == 0 {
-            if matches!(self.transport, Transport::Socket(_)) {
+        match self.ssl_shutdown() {
+            Ok(true) => Response::Success(1),
+            Ok(false) if matches!(self.transport, Transport::Socket(_)) => {
                 // The first call only sends close_notify. Retry immediately
                 // so already buffered peer records do not require a new edge.
-                let (result, error, os_error) =
-                    self.call_ssl(|ssl| unsafe { ffi::SSL_shutdown(ssl) });
-                if result == 0 {
-                    Response::WantRead
-                } else {
-                    ssl_io_response(result, error, os_error)
+                match self.ssl_shutdown() {
+                    Ok(true) => Response::Success(1),
+                    Ok(false) => Response::WantRead,
+                    Err((error, os_error)) => ssl_error_response(error, os_error),
                 }
-            } else {
-                Response::WantWrite
             }
-        } else {
-            ssl_io_response(result, error, os_error)
+            Ok(false) => Response::WantWrite,
+            Err((error, os_error)) => ssl_error_response(error, os_error),
         }
     }
 
@@ -1048,11 +943,9 @@ impl TlsServerInner {
             Ok(guard) => guard,
             Err(error) => return Response::Fail(error),
         };
-        let (result, error, os_error) = self.call_ssl(|ssl| unsafe { ffi::SSL_shutdown(ssl) });
-        if result >= 0 {
-            Response::Success(0)
-        } else {
-            ssl_io_response(result, error, os_error)
+        match self.ssl_shutdown() {
+            Ok(_) => Response::Success(0),
+            Err((error, os_error)) => ssl_error_response(error, os_error),
         }
     }
 
@@ -1064,17 +957,11 @@ impl TlsServerInner {
             return Response::Success(0);
         }
 
-        let length = match c_int_len(buffer.len()) {
-            Ok(length) => length,
-            Err(error) => return Response::Fail(error),
-        };
         let _sigpipe = match self.sigpipe_guard() {
             Ok(guard) => guard,
             Err(error) => return Response::Fail(error),
         };
-        let (result, error, os_error) =
-            self.call_ssl(|ssl| unsafe { ffi::SSL_read(ssl, buffer.as_mut_ptr().cast(), length) });
-        ssl_io_response(result, error, os_error)
+        self.ssl_read(buffer)
     }
 
     fn write(&self, buffer: &[u8]) -> Response {
@@ -1088,15 +975,10 @@ impl TlsServerInner {
             return Response::Success(0);
         }
 
-        let length = match c_int_len(buffer.len()) {
-            Ok(length) => length,
-            Err(error) => return Response::Fail(error),
-        };
-        let (result, error, os_error) =
-            self.call_ssl(|ssl| unsafe { ffi::SSL_write(ssl, buffer.as_ptr().cast(), length) });
-        ssl_io_response(result, error, os_error)
+        self.ssl_write_buffered(buffer)
     }
 
+    #[deny(clippy::undocumented_unsafe_blocks)]
     fn write_socket(&self, socket: &SocketBio, buffer: &[u8]) -> Response {
         let mut staging = socket.write.borrow_mut();
         if buffer.is_empty() && staging.as_ref().is_none_or(|write| write.pending == 0) {
@@ -1122,12 +1004,10 @@ impl TlsServerInner {
                 return Response::Fail(error);
             }
         };
-        // SAFETY: SSL is live and the buffer contains pending initialized bytes.
-        // The staging allocation stays live through retries and outlives SSL.
-        let (result, error, os_error) = self.call_ssl(|ssl| unsafe {
-            ffi::SSL_write(ssl, write.buffer.as_ptr().cast(), write.pending as c_int)
-        });
-        let response = ssl_io_response(result, error, os_error);
+        // SAFETY: this handle drives SSL on one thread. The socket owns the
+        // staging allocation, and keeps its pending prefix unchanged through
+        // retries. SSL drops before the staging buffer, even after abort.
+        let response = unsafe { ssl_ffi::write(self.get_ssl(), &write.buffer[..write.pending]) };
         match response {
             Response::Success(_) => write.pending = 0,
             Response::WantRead | Response::WantWrite => {}
@@ -1182,6 +1062,7 @@ mod tests {
     use super::*;
     use openssl::ssl::{Ssl, SslContext, SslMethod};
     use static_assertions::{assert_impl_all, assert_not_impl_any};
+    use std::os::fd::AsRawFd;
 
     assert_impl_all!(TlsServer: Send);
     assert_not_impl_any!(TlsServer: Sync, Clone);
@@ -1212,22 +1093,25 @@ mod tests {
     #[test]
     fn zero_ssl_io_result_uses_ssl_error_classification() {
         assert!(matches!(
-            ssl_io_response(0, ffi::SSL_ERROR_WANT_READ, 0),
+            ssl_io_response_from_error(0, ffi::SSL_ERROR_WANT_READ, 0),
             Response::WantRead
         ));
         assert!(matches!(
-            ssl_io_response(0, ffi::SSL_ERROR_WANT_WRITE, 0),
+            ssl_io_response_from_error(0, ffi::SSL_ERROR_WANT_WRITE, 0),
             Response::WantWrite
         ));
         assert!(matches!(
-            ssl_io_response(0, ffi::SSL_ERROR_ZERO_RETURN, 0),
+            ssl_io_response_from_error(0, ffi::SSL_ERROR_ZERO_RETURN, 0),
             Response::Eof
         ));
     }
 
     #[test]
     fn positive_ssl_io_result_reports_progress() {
-        assert_success_amount(ssl_io_response(17, ffi::SSL_ERROR_WANT_READ, 0), 17);
+        assert_success_amount(
+            ssl_io_response_from_error(17, ffi::SSL_ERROR_WANT_READ, 0),
+            17,
+        );
     }
 
     #[test]
@@ -1242,19 +1126,6 @@ mod tests {
         assert!(matches!(
             server.read(&mut [0]),
             Response::Fail(TlsServerError::Errno(Errno::BADF))
-        ));
-    }
-
-    #[test]
-    fn ssl_syscall_without_errno_does_not_report_a_stale_error() {
-        let server = test_tls_server(true);
-        unsafe { ffi::ERR_clear_error() };
-        errno::set_errno(errno::Errno(Errno::CONNRESET.raw_os_error()));
-        let (result, error, os_error) = server.inner.call_ssl(|_| -1);
-        assert_eq!(error, ffi::SSL_ERROR_SYSCALL);
-        assert!(matches!(
-            ssl_io_response(result, error, os_error),
-            Response::Fail(TlsServerError::TlsError(stack)) if stack.errors().is_empty()
         ));
     }
 
@@ -1364,6 +1235,8 @@ mod tests {
     fn socket_calls_survive_default_sigpipe_disposition() {
         const CHILD: &str = "KIMOJIO_TLS_SIGPIPE_CHILD";
         if std::env::var_os(CHILD).is_some() {
+            // SAFETY: SIG_DFL is a valid disposition for SIGPIPE. Only the
+            // dedicated test subprocess changes its process-wide disposition.
             unsafe { libc::signal(libc::SIGPIPE, libc::SIG_DFL) };
             let (mut server, peer) = test_socket_server(false);
             drop(peer);
@@ -1378,47 +1251,6 @@ mod tests {
             ])
             .env(CHILD, "1");
         assert!(child.status().unwrap().success());
-    }
-
-    #[test]
-    fn socket_sigpipe_guard_preserves_existing_mask_and_pending_signal() {
-        std::thread::spawn(|| unsafe {
-            let mut mask = std::mem::zeroed();
-            let mut old_mask = std::mem::zeroed();
-            libc::sigemptyset(&mut mask);
-            libc::sigaddset(&mut mask, libc::SIGPIPE);
-            assert_eq!(
-                libc::pthread_sigmask(libc::SIG_BLOCK, &mask, &mut old_mask),
-                0
-            );
-            assert_eq!(libc::pthread_kill(libc::pthread_self(), libc::SIGPIPE), 0);
-            {
-                let _guard = SocketSigpipeGuard::new().unwrap();
-            }
-            let mut pending = std::mem::zeroed();
-            assert_eq!(libc::sigpending(&mut pending), 0);
-            assert_eq!(libc::sigismember(&pending, libc::SIGPIPE), 1);
-            let mut current_mask = std::mem::zeroed();
-            assert_eq!(
-                libc::pthread_sigmask(libc::SIG_BLOCK, null_mut(), &mut current_mask),
-                0
-            );
-            assert_eq!(libc::sigismember(&current_mask, libc::SIGPIPE), 1);
-            let timeout = libc::timespec {
-                tv_sec: 0,
-                tv_nsec: 0,
-            };
-            assert_eq!(
-                libc::sigtimedwait(&mask, null_mut(), &timeout),
-                libc::SIGPIPE
-            );
-            assert_eq!(
-                libc::pthread_sigmask(libc::SIG_SETMASK, &old_mask, null_mut()),
-                0
-            );
-        })
-        .join()
-        .unwrap();
     }
 
     #[test]

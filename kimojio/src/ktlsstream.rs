@@ -440,10 +440,13 @@ mod tests {
         (client, server)
     }
 
+    #[deny(clippy::undocumented_unsafe_blocks)]
     fn kernel_enabled(fd: &OwnedFd, direction: libc::c_int) -> bool {
         let mut protocol_and_cipher = [0u8; 4];
         let mut len = protocol_and_cipher.len() as libc::socklen_t;
         // Request only the tls_crypto_info header, never any key material.
+        // SAFETY: fd stays open for this call. The output is writable for
+        // exactly the input length, and len is a writable socklen_t.
         unsafe {
             libc::getsockopt(
                 fd.as_raw_fd(),

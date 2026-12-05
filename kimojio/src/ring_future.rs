@@ -314,16 +314,24 @@ pub(crate) struct OwnedRequest(NonNull<dyn Any>);
 
 #[cfg(feature = "tls")]
 impl OwnedRequest {
+    #[deny(clippy::undocumented_unsafe_blocks)]
     fn into_box(self) -> Box<dyn Any> {
         let ptr = self.0;
         std::mem::forget(self);
+        // SAFETY: this is the unique allocation from Box::into_raw. The
+        // operation CQE has arrived, so the kernel no longer uses it and
+        // forgetting self prevents Drop from reconstructing a second Box.
         unsafe { Box::from_raw(ptr.as_ptr()) }
     }
 }
 
 #[cfg(feature = "tls")]
 impl Drop for OwnedRequest {
+    #[deny(clippy::undocumented_unsafe_blocks)]
     fn drop(&mut self) {
+        // SAFETY: this allocation came from Box::into_raw and has not been
+        // reclaimed. Once submitted, the ring holds its owner through the
+        // operation CQE, even if the future is canceled.
         drop(unsafe { Box::from_raw(self.0.as_ptr()) });
     }
 }
@@ -339,9 +347,14 @@ impl<R: 'static> OwnedRequestFuture<R> {
     /// Owns the request until the kernel completes the operation, including
     /// when the future is dropped. A kernel error also returns the request.
     ///
-    /// The request must retain the descriptor and all memory addressed by the
-    /// SQE. The kernel must stop using that memory at the CQE.
-    /// Dropping `request` must not re-enter the runtime.
+    /// # Safety
+    ///
+    /// `entry` must build a valid one-shot operation for `fd`. The request must
+    /// own or retain every descriptor and allocation the kernel uses. Any
+    /// pointers the kernel uses must remain valid, with the required access,
+    /// until the operation CQE. No Rust access may conflict with that access.
+    /// Dropping the request must not re-enter the runtime.
+    #[deny(clippy::undocumented_unsafe_blocks)]
     pub(crate) unsafe fn new(
         request: Box<R>,
         fd: i32,
@@ -351,6 +364,8 @@ impl<R: 'static> OwnedRequestFuture<R> {
     ) -> Self {
         let ptr = NonNull::new(Box::into_raw(request)).unwrap();
         let owned = OwnedRequest(ptr);
+        // SAFETY: Box::into_raw transferred unique ownership of an initialized
+        // R. The SQE has not been submitted and owned keeps R at a stable address.
         let entry = entry(unsafe { &mut *ptr.as_ptr() });
         Self {
             inner: UsizeFuture::with_polled(
@@ -586,6 +601,7 @@ mod test {
     }
 
     #[cfg(feature = "tls")]
+    #[deny(clippy::undocumented_unsafe_blocks)]
     fn submit_read(
         request: Box<ReadRequest>,
         flags: rustix::net::RecvFlags,
@@ -593,6 +609,9 @@ mod test {
         use std::os::fd::AsRawFd;
 
         let fd = request.fd.as_raw_fd();
+        // SAFETY: the request owns fd and the one writable byte. RECV is
+        // one-shot and no kernel access survives the operation CQE. The test
+        // destructor only sets a Cell and does not re-enter the runtime.
         unsafe {
             super::OwnedRequestFuture::new(
                 request,

@@ -19,11 +19,13 @@
 //! even if the caller drops the future. This keeps the buffers valid without
 //! sharing them with Rust code while the kernel can access them.
 
+#![deny(clippy::undocumented_unsafe_blocks)]
+
 use std::os::fd::AsRawFd;
 use std::rc::Rc;
 use std::time::Instant;
 
-use kimojio_tls::{ReceivedRecord, RecordType, RequestType};
+use kimojio_tls::{ReceivedRecord, RequestType, record_control::RecordControl};
 use rustix::io_uring::MsgHdr;
 use rustix::net::{RecvFlags, SendFlags};
 use rustix_uring::{opcode, squeue, types::Fd};
@@ -39,19 +41,13 @@ enum Direction {
     Send(RequestType),
 }
 
-#[repr(C)]
-struct RecordControl {
-    header: libc::cmsghdr,
-    record_type: u8,
-}
-
 struct Message {
     fd: Rc<OwnedFd>,
     direction: Direction,
     bytes: Vec<u8>,
     control: RecordControl,
     iov: libc::iovec,
-    header: libc::msghdr,
+    header: MsgHdr,
 }
 
 impl Message {
@@ -60,9 +56,20 @@ impl Message {
             fd,
             direction,
             bytes,
-            control: unsafe { std::mem::zeroed() },
-            iov: unsafe { std::mem::zeroed() },
-            header: unsafe { std::mem::zeroed() },
+            control: RecordControl::default(),
+            iov: libc::iovec {
+                iov_base: std::ptr::null_mut(),
+                iov_len: 0,
+            },
+            header: MsgHdr {
+                msg_name: std::ptr::null_mut(),
+                msg_namelen: 0,
+                msg_iov: std::ptr::null_mut(),
+                msg_iovlen: 0,
+                msg_control: std::ptr::null_mut(),
+                msg_controllen: 0,
+                msg_flags: RecvFlags::empty(),
+            },
         })
     }
 
@@ -77,7 +84,10 @@ impl Message {
                 Direction::Send(_) => IOType::Send,
             };
             let fd = self.fd.as_raw_fd();
-            // All SQE pointers refer to this request or its owned buffer.
+            // SAFETY: prepare points the SQE at fields of this stable allocation
+            // or its owned byte buffer. The request keeps the fd open. SEND,
+            // SENDMSG and RECVMSG release those pointers by the operation CQE.
+            // Dropping Message only drops its fields and cannot re-enter the runtime.
             let (result, message) = unsafe {
                 OwnedRequestFuture::new(self, fd, timeout, io_type, |message| {
                     message.prepare().flags(squeue::Flags::ASYNC)
@@ -110,54 +120,44 @@ impl Message {
 
         self.iov.iov_base = bytes.cast();
         self.iov.iov_len = len;
-        self.header.msg_iov = &raw mut self.iov;
+        // libc::iovec has the Linux iovec layout: a pointer followed by a size_t.
+        self.header.msg_iov = (&raw mut self.iov).cast();
         self.header.msg_iovlen = 1;
+        self.header.msg_flags = RecvFlags::empty();
+        if let Direction::Send(RequestType::Explicit(record_type)) = self.direction {
+            self.control = RecordControl::send(record_type);
+            self.header.msg_controllen = RecordControl::SEND_LEN;
+        } else {
+            self.control = RecordControl::default();
+            self.header.msg_controllen = size_of::<RecordControl>();
+        }
         self.header.msg_control = (&raw mut self.control).cast();
-        self.header.msg_flags = 0;
-        let header = (&raw mut self.header).cast::<MsgHdr>();
+        // Finish initializing the header before handing out a pointer to it.
+        let header = &raw mut self.header;
         match self.direction {
-            Direction::Receive => {
-                self.header.msg_controllen = size_of::<RecordControl>();
-                opcode::RecvMsg::new(fd, header)
-                    .flags(RecvFlags::DONTWAIT)
-                    .build()
-            }
-            Direction::Send(RequestType::Explicit(record_type)) => {
-                let len = unsafe { libc::CMSG_LEN(1) } as usize;
-                self.control.header.cmsg_len = len;
-                self.control.header.cmsg_level = libc::SOL_TLS;
-                self.control.header.cmsg_type = libc::TLS_SET_RECORD_TYPE;
-                self.control.record_type = record_type.as_byte();
-                self.header.msg_controllen = len;
-                opcode::SendMsg::new(fd, header)
-                    .flags(SendFlags::DONTWAIT | SendFlags::NOSIGNAL)
-                    .build()
-            }
+            Direction::Receive => opcode::RecvMsg::new(fd, header)
+                .flags(RecvFlags::DONTWAIT)
+                .build(),
+            Direction::Send(RequestType::Explicit(_)) => opcode::SendMsg::new(fd, header)
+                .flags(SendFlags::DONTWAIT | SendFlags::NOSIGNAL)
+                .build(),
             Direction::Send(RequestType::ApplicationData) => unreachable!(),
         }
     }
 
     fn read_record(&mut self, len: usize) -> Result<ReceivedRecord, Errno> {
-        if len == 0 && self.header.msg_controllen == 0 && self.header.msg_flags == 0 {
+        if len == 0 && self.header.msg_controllen == 0 && self.header.msg_flags.is_empty() {
             return Ok(ReceivedRecord::Eof);
         }
-        let cmsg_len = unsafe { libc::CMSG_LEN(1) } as usize;
-        let control = &self.control;
-        if len > self.bytes.len()
-            || self.header.msg_flags & (libc::MSG_TRUNC | libc::MSG_CTRUNC) != 0
-            || self.header.msg_controllen < cmsg_len
-            || control.header.cmsg_len != cmsg_len
-            || control.header.cmsg_level != libc::SOL_TLS
-            || control.header.cmsg_type != libc::TLS_GET_RECORD_TYPE
-        {
+        // rustix does not name MSG_CTRUNC, but MsgHdr preserves the output bits.
+        let truncated = RecvFlags::TRUNC | RecvFlags::from_bits_retain(libc::MSG_CTRUNC as u32);
+        if len > self.bytes.len() || self.header.msg_flags.intersects(truncated) {
             return Err(Errno::BADMSG);
         }
+        let record_type = self.control.received(self.header.msg_controllen)?;
         let mut bytes = std::mem::take(&mut self.bytes);
         bytes.truncate(len);
-        Ok(ReceivedRecord::Record {
-            bytes,
-            record_type: RecordType::from_byte(control.record_type),
-        })
+        Ok(ReceivedRecord::Record { bytes, record_type })
     }
 }
 

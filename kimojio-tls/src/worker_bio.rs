@@ -107,12 +107,12 @@ enum Workers {
 
 impl Workers {
     fn new(directions: WorkerDirections) -> Self {
-        let read = || RefCell::new(Receive::Active(Request::Idle));
-        let write = || RefCell::new(Request::Idle);
+        let read = RefCell::new(Receive::Active(Request::Idle));
+        let write = RefCell::new(Request::Idle);
         match directions {
-            WorkerDirections::Read => Self::Read(read()),
-            WorkerDirections::Write => Self::Write(write()),
-            WorkerDirections::Both => Self::Both(read(), write()),
+            WorkerDirections::Read => Self::Read(read),
+            WorkerDirections::Write => Self::Write(write),
+            WorkerDirections::Both => Self::Both(read, write),
         }
     }
 
@@ -357,6 +357,7 @@ impl WorkerBio {
             }
         }
     }
+
     fn did_native_write(&self) {
         self.request_type.set(RequestType::ApplicationData);
     }

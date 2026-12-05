@@ -45,6 +45,11 @@ pub(in super::super) struct WorkerSsl {
     state: State,
 }
 
+// SAFETY: the SSL, method, and callback state move together. The callback
+// pointers still address the same allocations after the move. OpenSSL invokes
+// callbacks synchronously, and borrows of the owner cannot cross threads.
+unsafe impl Send for WorkerSsl {}
+
 struct State(NonNull<WorkerBio>);
 
 impl Drop for State {
