@@ -24,6 +24,9 @@ Key characteristics:
 
 Kimojio requires Linux Kernel of at least version 5.15 for sufficient I/O uring support.
 
+The default `tls` feature requires OpenSSL 3.0 or later and its development
+headers. Builds without TLS do not require OpenSSL.
+
 ### Installing
 
 1. Add kimojio to your project:

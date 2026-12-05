@@ -19,9 +19,9 @@ use openssl::{
 use openssl_sys as ffi;
 use rustix_uring::Errno;
 
-#[cfg(all(openssl300, target_os = "linux"))]
+#[cfg(target_os = "linux")]
 mod worker_bio;
-#[cfg(all(test, openssl300, target_os = "linux"))]
+#[cfg(all(test, target_os = "linux"))]
 mod worker_tests;
 
 /// An owned kTLS plaintext send requested by OpenSSL.
@@ -51,7 +51,6 @@ const SSL_ERROR_WANT_ASYNC_JOB: c_int = 10;
 const SSL_ERROR_WANT_CLIENT_HELLO_CB: c_int = 11;
 const SSL_ERROR_WANT_RETRY_VERIFY: c_int = 12;
 
-#[cfg(openssl300)]
 unsafe extern "C" {
     fn SSL_set_options(ssl: *mut ffi::SSL, options: u64) -> u64;
 }
@@ -166,7 +165,7 @@ struct SocketBio {
     fd: OwnedFd,
     write: RefCell<Option<SocketWrite>>,
     aborted: Cell<bool>,
-    #[cfg(all(openssl300, target_os = "linux"))]
+    #[cfg(target_os = "linux")]
     worker: Option<Box<worker_bio::WorkerBio>>,
 }
 
@@ -544,7 +543,7 @@ impl TlsServer {
         // BIO_NOCLOSE leaves the descriptor owned exclusively by OwnedFd.
         let bio = NonNull::new(unsafe { ffi::BIO_new_socket(socket.as_raw_fd(), 0) })
             .ok_or_else(|| TlsServerError::TlsError(get_ssl_error()))?;
-        #[cfg(all(openssl300, target_os = "linux"))]
+        #[cfg(target_os = "linux")]
         let (bio, worker) = if read_worker || write_worker {
             let (bio, worker) =
                 worker_bio::WorkerBio::new(bio, socket.as_raw_fd(), read_worker, write_worker)?;
@@ -552,16 +551,14 @@ impl TlsServer {
         } else {
             (bio, None)
         };
-        #[cfg(not(all(openssl300, target_os = "linux")))]
+        #[cfg(not(target_os = "linux"))]
         let _ = (read_worker, write_worker);
         if is_server {
             ssl.set_accept_state();
         } else {
             ssl.set_connect_state();
         }
-        #[cfg(openssl300)]
         unsafe {
-            // SSL_OP_ENABLE_KTLS was added in OpenSSL 3.0.
             const SSL_OP_ENABLE_KTLS: u64 = 1 << 3;
             SSL_set_options(ssl.as_ptr(), SSL_OP_ENABLE_KTLS);
         }
@@ -583,7 +580,7 @@ impl TlsServer {
                     fd: socket,
                     write: RefCell::new(None),
                     aborted: Cell::new(false),
-                    #[cfg(all(openssl300, target_os = "linux"))]
+                    #[cfg(target_os = "linux")]
                     worker,
                 }),
                 state: Cell::new(TlsHandleState::Handshake),
@@ -740,7 +737,7 @@ impl TlsServerInner {
         }
     }
 
-    #[cfg(all(openssl300, target_os = "linux"))]
+    #[cfg(target_os = "linux")]
     fn worker(&self) -> Option<&worker_bio::WorkerBio> {
         match &self.transport {
             Transport::Socket(socket) => socket.worker.as_deref(),
@@ -749,7 +746,7 @@ impl TlsServerInner {
     }
 
     fn take_worker_read(&self) -> Option<usize> {
-        #[cfg(all(openssl300, target_os = "linux"))]
+        #[cfg(target_os = "linux")]
         if let Some(worker) = self.worker() {
             return worker.take_read();
         }
@@ -757,7 +754,7 @@ impl TlsServerInner {
     }
 
     fn worker_directions(&self) -> (bool, bool) {
-        #[cfg(all(openssl300, target_os = "linux"))]
+        #[cfg(target_os = "linux")]
         if let Some(worker) = self.worker() {
             return worker.directions();
         }
@@ -765,7 +762,7 @@ impl TlsServerInner {
     }
 
     fn finish_worker_read(&self, result: Result<(Vec<u8>, Option<u8>), Errno>) {
-        #[cfg(all(openssl300, target_os = "linux"))]
+        #[cfg(target_os = "linux")]
         if let Some(worker) = self.worker() {
             worker.finish_read(result);
             return;
@@ -774,7 +771,7 @@ impl TlsServerInner {
     }
 
     fn take_worker_write(&self) -> Option<WorkerWrite> {
-        #[cfg(all(openssl300, target_os = "linux"))]
+        #[cfg(target_os = "linux")]
         if let Some(worker) = self.worker() {
             return worker.take_write();
         }
@@ -782,7 +779,7 @@ impl TlsServerInner {
     }
 
     fn finish_worker_write(&self, result: Result<usize, Errno>) {
-        #[cfg(all(openssl300, target_os = "linux"))]
+        #[cfg(target_os = "linux")]
         if let Some(worker) = self.worker() {
             worker.finish_write(result);
         }
@@ -793,7 +790,7 @@ impl TlsServerInner {
         let Transport::Socket(socket) = &self.transport else {
             return;
         };
-        #[cfg(all(openssl300, target_os = "linux"))]
+        #[cfg(target_os = "linux")]
         if let Some(worker) = &socket.worker {
             worker.abort();
         }
@@ -813,7 +810,7 @@ impl TlsServerInner {
         {
             self.abort_socket();
         }
-        #[cfg(all(openssl300, target_os = "linux"))]
+        #[cfg(target_os = "linux")]
         if socket
             .worker
             .as_ref()
@@ -840,7 +837,6 @@ impl TlsServerInner {
         if self.socket_bio_fd().is_none() {
             return (false, false);
         }
-        #[cfg(openssl300)]
         unsafe {
             // BIO_get_ktls_send/recv are macros over these BIO_ctrl commands.
             const BIO_CTRL_GET_KTLS_SEND: c_int = 73;
@@ -860,15 +856,13 @@ impl TlsServerInner {
             );
             (tx > 0, rx > 0)
         }
-        #[cfg(not(openssl300))]
-        (false, false)
     }
 
     fn socket_error(&self) -> Option<Response> {
         let Transport::Socket(socket) = &self.transport else {
             return None;
         };
-        #[cfg(all(openssl300, target_os = "linux"))]
+        #[cfg(target_os = "linux")]
         if let Some(worker) = &socket.worker {
             if worker.aborted.get() {
                 socket.aborted.set(true);

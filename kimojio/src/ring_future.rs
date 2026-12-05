@@ -662,7 +662,6 @@ mod test {
         assert!(dropped.get());
     }
 
->>>>>>> conflict 1 of 1 ends
     async fn completion_result<T: Unpin, C: super::MakeResult<T>>(
         future: &super::RingFuture<'_, T, C>,
     ) -> Result<u32, crate::Errno> {
