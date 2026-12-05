@@ -878,6 +878,13 @@ impl TaskState {
             // on our owned Rc<> indicates that we are the only owner of the completion.
             && Rc::strong_count(&completion) == 1
         {
+            #[cfg(feature = "tls")]
+            if let crate::CompletionResources::OwnedRequest(request) = &completion.owned_resources
+                && request.borrow().is_some()
+            {
+                // Do not keep an abandoned request and its fd in the pool.
+                return;
+            }
             self.completion_pool.push_back(completion)
         }
     }

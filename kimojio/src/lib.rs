@@ -148,6 +148,8 @@ enum CompletionResources {
     CloseFd(std::cell::Cell<Option<OwnedFd>>),
     Timespec(rustix_uring::types::Timespec),
     Box(Box<dyn std::any::Any>),
+    #[cfg(feature = "tls")]
+    OwnedRequest(std::cell::RefCell<Option<ring_future::OwnedRequest>>),
     Rc(Rc<dyn std::any::Any>),
     InlineBuffer([u8; 8]),
 }

@@ -12,6 +12,8 @@ use std::pin::Pin;
 use std::rc::Rc;
 use std::task::{Context, Poll};
 use std::time::Duration;
+#[cfg(feature = "tls")]
+use std::{any::Any, cell::RefCell, ptr::NonNull};
 
 use rustix::fd::FromRawFd;
 use rustix::io_uring::io_uring_user_data;
@@ -54,6 +56,9 @@ pub type UringCmdFuture<'a> = RingFuture<'a, [u64; 2], ResultToCqe>;
 pub trait MakeResult<T: Unpin>: Unpin {
     fn make_success(value: u32, cqe: &[u64; 2]) -> T;
 }
+
+// The outer error means no CQE was observed and the request cannot be returned.
+type CompletionResult<T, R> = Result<(Result<T, Errno>, R), Errno>;
 
 pub struct RingFuture<'a, T: Unpin, C: MakeResult<T>> {
     handle: Option<Rc<Completion>>,
@@ -149,6 +154,19 @@ impl<'a, T: Unpin, C: MakeResult<T>> Future for RingFuture<'a, T, C> {
     type Output = Result<T, Errno>;
 
     fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
+        self.poll_with(cx, |_| ())
+            .map(|result| result.and_then(|(result, ())| result))
+    }
+}
+
+impl<T: Unpin, C: MakeResult<T>> RingFuture<'_, T, C> {
+    // The callback runs only after a real completion, not a fault injected
+    // into the future while the kernel can still access the request.
+    fn poll_with<R>(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        reclaim: impl FnOnce(&Completion) -> R,
+    ) -> Poll<CompletionResult<T, R>> {
         let mut task_state = TaskState::get();
 
         #[cfg(feature = "fault_injection")]
@@ -277,12 +295,94 @@ impl<'a, T: Unpin, C: MakeResult<T>> Future for RingFuture<'a, T, C> {
             }
         });
 
-        if matches!(result, Poll::Ready(_)) {
-            let completion = handle_ref.take().unwrap();
-            task_state.return_completion(completion);
+        match result {
+            Poll::Ready(result) => {
+                let completion = handle_ref.take().unwrap();
+                let resource = reclaim(&completion);
+                task_state.return_completion(completion);
+                Poll::Ready(Ok((result, resource)))
+            }
+            Poll::Pending => Poll::Pending,
         }
+    }
+}
 
-        result
+// Keep the allocation at a stable address without materializing another Box
+// or reference while the kernel holds pointers into it.
+#[cfg(feature = "tls")]
+pub(crate) struct OwnedRequest(NonNull<dyn Any>);
+
+#[cfg(feature = "tls")]
+impl OwnedRequest {
+    fn into_box(self) -> Box<dyn Any> {
+        let ptr = self.0;
+        std::mem::forget(self);
+        unsafe { Box::from_raw(ptr.as_ptr()) }
+    }
+}
+
+#[cfg(feature = "tls")]
+impl Drop for OwnedRequest {
+    fn drop(&mut self) {
+        drop(unsafe { Box::from_raw(self.0.as_ptr()) });
+    }
+}
+
+#[cfg(feature = "tls")]
+pub(crate) struct OwnedRequestFuture<R> {
+    inner: UsizeFuture<'static>,
+    resource: std::marker::PhantomData<fn() -> R>,
+}
+
+#[cfg(feature = "tls")]
+impl<R: 'static> OwnedRequestFuture<R> {
+    /// Owns the request until the kernel completes the operation, including
+    /// when the future is dropped. A kernel error also returns the request.
+    ///
+    /// The request must retain the descriptor and all memory addressed by the
+    /// SQE. The kernel must stop using that memory at the CQE.
+    /// Dropping `request` must not re-enter the runtime.
+    pub(crate) unsafe fn new(
+        request: Box<R>,
+        fd: i32,
+        timeout: Option<Duration>,
+        io_type: IOType,
+        entry: impl FnOnce(&mut R) -> rustix_uring::squeue::Entry,
+    ) -> Self {
+        let ptr = NonNull::new(Box::into_raw(request)).unwrap();
+        let owned = OwnedRequest(ptr);
+        let entry = entry(unsafe { &mut *ptr.as_ptr() });
+        Self {
+            inner: UsizeFuture::with_polled(
+                entry,
+                fd,
+                timeout,
+                io_type,
+                false,
+                CompletionResources::OwnedRequest(RefCell::new(Some(owned))),
+            ),
+            resource: std::marker::PhantomData,
+        }
+    }
+}
+
+#[cfg(feature = "tls")]
+impl<R: 'static> Future for OwnedRequestFuture<R> {
+    type Output = CompletionResult<usize, Box<R>>;
+
+    fn poll(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
+        Pin::new(&mut self.inner).poll_with(cx, |completion| {
+            let CompletionResources::OwnedRequest(request) = &completion.owned_resources else {
+                unreachable!("owned I/O must retain its request");
+            };
+            request
+                .borrow_mut()
+                .take()
+                .expect("request already returned")
+                .into_box()
+                .downcast::<R>()
+                .expect("completion returned the wrong request type")
+        })
     }
 }
 
@@ -471,6 +571,98 @@ mod test {
         }
     }
 
+    #[cfg(feature = "tls")]
+    struct ReadRequest {
+        fd: OwnedFd,
+        byte: [u8; 1],
+        dropped: Rc<std::cell::Cell<bool>>,
+    }
+
+    #[cfg(feature = "tls")]
+    impl Drop for ReadRequest {
+        fn drop(&mut self) {
+            self.dropped.set(true);
+        }
+    }
+
+    #[cfg(feature = "tls")]
+    fn submit_read(
+        request: Box<ReadRequest>,
+        flags: rustix::net::RecvFlags,
+    ) -> super::OwnedRequestFuture<ReadRequest> {
+        use std::os::fd::AsRawFd;
+
+        let fd = request.fd.as_raw_fd();
+        unsafe {
+            super::OwnedRequestFuture::new(
+                request,
+                fd,
+                Some(std::time::Duration::from_secs(2)),
+                crate::io_type::IOType::Recv,
+                |request| {
+                    rustix_uring::opcode::Recv::new(
+                        rustix_uring::types::Fd(fd),
+                        request.byte.as_mut_ptr(),
+                        1,
+                    )
+                    .flags(flags)
+                    .build()
+                    .flags(rustix_uring::squeue::Flags::ASYNC)
+                },
+            )
+        }
+    }
+
+    #[cfg(feature = "tls")]
+    #[crate::test]
+    async fn owned_read_returns_request_for_retry() {
+        use rustix::net::{RecvFlags, SendFlags, send};
+
+        let (fd, peer) = crate::pipe::bipipe();
+        let dropped = Rc::new(std::cell::Cell::new(false));
+        let request = Box::new(ReadRequest {
+            fd,
+            byte: [0],
+            dropped: dropped.clone(),
+        });
+        let (result, request) = submit_read(request, RecvFlags::DONTWAIT).await.unwrap();
+        assert_eq!(result, Err(Errno::AGAIN));
+        assert!(!dropped.get());
+
+        assert_eq!(send(&peer, b"k", SendFlags::empty()), Ok(1));
+        let (result, request) = submit_read(request, RecvFlags::DONTWAIT).await.unwrap();
+        assert_eq!(result, Ok(1));
+        assert_eq!(&request.byte, b"k");
+        drop(request);
+        assert!(dropped.get());
+    }
+
+    #[cfg(feature = "tls")]
+    #[crate::test]
+    async fn abandoned_owned_read_drops_request_after_cqe() {
+        let (fd, _peer) = crate::pipe::bipipe();
+        let dropped = Rc::new(std::cell::Cell::new(false));
+        let mut read = Box::pin(submit_read(
+            Box::new(ReadRequest {
+                fd,
+                byte: [0],
+                dropped: dropped.clone(),
+            }),
+            rustix::net::RecvFlags::empty(),
+        ));
+        assert!(futures::poll!(read.as_mut()).is_pending());
+        drop(read);
+        assert!(!dropped.get());
+
+        // Drain the CQEs without creating another request that recycles the pool.
+        let mut state = super::TaskState::get();
+        while state.stats.in_flight_io.get() != 0 {
+            state = super::submit_and_complete_io(state, false, false);
+        }
+        assert!(dropped.get());
+    }
+
+>>>>>>> conflict 1 of 1 ends
     async fn completion_result<T: Unpin, C: super::MakeResult<T>>(
         future: &super::RingFuture<'_, T, C>,
     ) -> Result<u32, crate::Errno> {
