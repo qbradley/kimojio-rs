@@ -244,10 +244,11 @@ struct SocketBio {
     write: RefCell<Option<SocketWrite>>,
 }
 
-#[derive(Clone, Copy)]
 enum TlsHandleState {
     HandshakeWantWrite,
     Handshake,
+    FlushingHandshakeError(TlsServerError),
+    HandshakeFailed,
     Started,
 }
 
@@ -819,27 +820,56 @@ impl TlsServerInner {
         if let Some(error) = self.socket_error() {
             return error;
         }
+        let state = self.state.replace(TlsHandleState::HandshakeFailed);
+        match state {
+            TlsHandleState::FlushingHandshakeError(error) => {
+                return self.flush_handshake_error(error);
+            }
+            TlsHandleState::HandshakeFailed => {
+                return Response::Fail(TlsServerError::Errno(Errno::INVAL));
+            }
+            _ => {}
+        }
         let Err((error, os_error)) = self.ssl_handshake() else {
             self.state.set(TlsHandleState::Started);
             return Response::Success(0);
         };
         if matches!(self.transport, Transport::Socket(_)) {
+            self.state.set(state);
             return ssl_error_response(error, os_error);
         }
-        match self.state.get() {
+        let response = match ssl_error_response(error, os_error) {
+            Response::Fail(error) => return self.flush_handshake_error(error),
+            response => response,
+        };
+        match state {
             TlsHandleState::HandshakeWantWrite => {
                 self.state.set(TlsHandleState::Handshake);
                 Response::WantWrite
             }
             TlsHandleState::Handshake => {
                 self.state.set(TlsHandleState::HandshakeWantWrite);
-                match error {
-                    ffi::SSL_ERROR_WANT_WRITE => Response::WantWrite,
-                    ffi::SSL_ERROR_WANT_READ => Response::WantRead,
-                    _ => ssl_error_response(error, os_error),
-                }
+                response
             }
             TlsHandleState::Started => Response::Fail(TlsServerError::Errno(Errno::INVAL)),
+            TlsHandleState::FlushingHandshakeError(_) | TlsHandleState::HandshakeFailed => {
+                unreachable!()
+            }
+        }
+    }
+
+    fn flush_handshake_error(&self, error: TlsServerError) -> Response {
+        // Send any queued alert without calling OpenSSL again after a fatal error.
+        if self
+            .application_bio()
+            .and_then(ApplicationBio::read_lease)
+            .is_some()
+        {
+            self.state
+                .set(TlsHandleState::FlushingHandshakeError(error));
+            Response::WantWrite
+        } else {
+            Response::Fail(error)
         }
     }
 
@@ -998,6 +1028,50 @@ mod tests {
         let ctx = SslContext::builder(SslMethod::tls()).unwrap().build();
         let ssl = Ssl::new(&ctx).unwrap();
         TlsServer::from_ssl(ssl, 1024, is_server).unwrap()
+    }
+
+    #[test]
+    fn buffered_handshake_preserves_the_error_after_flushing_an_alert() {
+        use openssl::ssl::SslVersion;
+
+        let make_tls = |version, is_server| {
+            let mut context = SslContext::builder(SslMethod::tls()).unwrap();
+            context.set_min_proto_version(Some(version)).unwrap();
+            context.set_max_proto_version(Some(version)).unwrap();
+            let ssl = Ssl::new(&context.build()).unwrap();
+            TlsServer::from_ssl(ssl, 4096, is_server).unwrap()
+        };
+        let mut client = make_tls(SslVersion::TLS1_2, false);
+        let mut server = make_tls(SslVersion::TLS1_3, true);
+        assert!(matches!(
+            client.client_side_handshake(),
+            Response::WantWrite
+        ));
+        let hello = client.read_lease().unwrap();
+        let len = hello.as_ref().len();
+        let mut input = server.write_lease().unwrap();
+        input.as_mut()[..len].copy_from_slice(hello.as_ref());
+        input.commit(len);
+        hello.consume(len);
+
+        assert!(matches!(
+            server.server_side_handshake(),
+            Response::WantWrite
+        ));
+        let alert = server.read_lease().unwrap();
+        assert_eq!(alert.as_ref()[0], 21); // TLS Alert record.
+        let len = alert.as_ref().len();
+        alert.consume(len);
+        let Response::Fail(TlsServerError::TlsError(stack)) = server.server_side_handshake() else {
+            panic!("expected the original TLS error after flushing the alert");
+        };
+        assert!(
+            stack
+                .errors()
+                .iter()
+                .any(|error| error.reason() == Some("unsupported protocol")),
+            "{stack}"
+        );
     }
 
     fn assert_success_amount(response: Response, expected: usize) {
