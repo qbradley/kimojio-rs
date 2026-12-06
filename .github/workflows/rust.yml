@@ -53,6 +53,9 @@ jobs:
 
     - name: Check features
       run: cargo +${{ matrix.rust }} clippy --locked --all-targets --all-features -- -D warnings
+
+    - name: Check build without TLS
+      run: cargo +${{ matrix.rust }} check --locked -p kimojio --no-default-features --lib
     
   coverage:
     if: github.repository == 'Azure/kimojio-rs'
