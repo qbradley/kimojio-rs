@@ -119,15 +119,10 @@ fn process_completions(
     while let Some(cqe) = task_state.get_next_cqe(iopoll) {
         completions += 1;
         // SAFETY: there was one Rc::into_raw when the SQE was successfully
-        // submitted and there will be one resulting CQE where we reconstitute
-        // the Rc. When a timeout is used, there is a compensating
-        // Rc::increment_strong_count() so the second CQE used for the timeout
-        // will hold a pointer to an Rc<> with a remaining ref count of 1,
-        // which is then still safe here.
+        // submitted and the operation CQE takes it back. Linked timeouts and
+        // cancellation SQEs do not carry that pointer.
         let user_data_ptr = cqe.user_data().ptr();
-        // if user_data is None, then this is a timeout completion, we need to skip it
         if user_data_ptr.is_null() {
-            // This is a timeout completion, we need to skip it
             continue;
         }
         let pool_handle = unsafe { Rc::from_raw(user_data_ptr as *mut Completion) };
@@ -137,17 +132,19 @@ fn process_completions(
         let task_state_mut = &mut *task_state;
         let trace = &mut task_state_mut.trace_buffer;
 
-        let waker = pool_handle.state.use_mut(|state| match state {
+        let (waker, abandoned) = pool_handle.state.use_mut(|state| match state {
             CompletionState::Idle { .. } => {
                 panic!("You can't get a completion for an entry that is not submitted")
             }
             CompletionState::Submitted {
                 waker,
                 canceled,
+                abandoned,
                 activity_id,
                 tag,
             } => {
                 let waker = waker.clone();
+                let abandoned = *abandoned;
                 if result == Err(Errno::CANCELED) && !*canceled {
                     result = Err(Errno::TIME);
                 }
@@ -170,18 +167,24 @@ fn process_completions(
                     big_cqe: *cqe.big_cqe(),
                 };
 
-                waker
+                (waker, abandoned)
             }
             CompletionState::Terminated | CompletionState::Completed { .. } => {
                 panic!("You can't get a completion twice")
             }
         });
 
-        task_state.return_completion(pool_handle);
+        let released = if abandoned {
+            task_state.abandoned_io[usize::from(iopoll)] -= 1;
+            Some(pool_handle)
+        } else {
+            task_state.return_completion(pool_handle);
+            None
+        };
 
-        // Drop and re-borrow task_state so that wake_by_ref has the option
-        // to access it via thread local storage.
+        // Resource destructors and wakers can re-enter TaskState.
         let task_state_ref = task_state.into_inner();
+        drop(released);
         waker.wake();
         task_state = task_state_ref.borrow_mut();
     }
@@ -231,72 +234,61 @@ pub(crate) fn submit_and_complete_io_all(
 ///
 /// Returns the tag for tracing purposes.
 pub(crate) fn submit_and_complete_io(
-    mut task_state: TaskStateCellRef<'_>,
+    task_state: TaskStateCellRef<'_>,
     busy_poll: bool,
     iopoll: bool,
 ) -> TaskStateCellRef<'_> {
+    let polling_ios = task_state.stats.in_flight_io_poll.get();
+    if iopoll && polling_ios == 0 {
+        return task_state;
+    }
+
+    // Do not block while tasks or IOPOLL completions can make progress.
+    let want = usize::from(!busy_poll && !iopoll && !task_state.any_ready() && polling_ios == 0);
+    enter_and_complete_io(task_state, want, iopoll)
+}
+
+fn enter_and_complete_io(
+    mut task_state: TaskStateCellRef<'_>,
+    want: usize,
+    iopoll: bool,
+) -> TaskStateCellRef<'_> {
     let tracing_info = {
-        let any_ready = task_state.any_ready();
         let ring_tag = task_state.get_next_tag();
         let task_state = &mut *task_state;
-        let stats = &task_state.stats;
-        let in_flight_io_poll = stats.in_flight_io_poll.get();
-        let in_flight_io = stats.in_flight_io.get();
-        let enter_stats_wait = &mut task_state.enter_stats_wait;
-        let enter_stats = &mut task_state.enter_stats;
-        let ring = &mut task_state.ring;
-        let ring_poll = &mut task_state.ring_poll;
-        let ring = if iopoll { ring_poll } else { ring };
-
-        if iopoll && in_flight_io_poll == 0 {
-            // nothing to add, nothing in flight, just return
-            None
+        let (ring, in_flight_io) = if iopoll {
+            (
+                &mut task_state.ring_poll,
+                task_state.stats.in_flight_io_poll.get(),
+            )
         } else {
-            let start_time = crate::timer::Timer::ticks();
-
-            // If there are pending tasks to be executed, we do not want to block
-            // in the kernel waiting IO completions. Instead, we want to pull new
-            // completions out of the kernel and then process the ready tasks along
-            // with the new completions and tasks woken up by those completions
-            let (want, enter_stats) = if busy_poll || iopoll || any_ready || in_flight_io_poll > 0 {
-                (0, enter_stats)
+            (&mut task_state.ring, task_state.stats.in_flight_io.get())
+        };
+        let start_time = Timer::ticks();
+        let submissions = if ring.should_enter(want) {
+            let enter_stats = if want == 0 {
+                &mut task_state.enter_stats
             } else {
-                (1, enter_stats_wait)
+                &mut task_state.enter_stats_wait
             };
-
-            let submissions = if ring.should_enter(want) {
-                enter_stats.start();
-                let submissions = ring.submit_and_wait(want);
-                enter_stats.stop();
-                submissions
-            } else {
-                0
-            };
-
-            // do not double count the submissions
-            let submissions = submissions as u64;
-            let in_flight_io = if iopoll {
-                in_flight_io_poll
-            } else {
-                in_flight_io
-            } - submissions;
-
-            Some(RingEventTraceInfo {
-                start_time,
-                submissions,
-                want: want > 0,
-                in_flight_io,
-                ring_tag,
-                iopoll,
-            })
+            enter_stats.start();
+            let submissions = ring.submit_and_wait(want);
+            enter_stats.stop();
+            submissions as u64
+        } else {
+            0
+        };
+        RingEventTraceInfo {
+            start_time,
+            submissions,
+            want: want > 0,
+            in_flight_io: in_flight_io - submissions,
+            ring_tag,
+            iopoll,
         }
     };
 
-    if let Some(tracing_info) = tracing_info {
-        task_state = process_completions(task_state, tracing_info);
-    }
-
-    task_state
+    process_completions(task_state, tracing_info)
 }
 
 pub struct Runtime {
@@ -556,6 +548,17 @@ impl Runtime {
         // dropping `old_state`, because arbitrary Drop code may re-enter
         // TaskState::get().
         let mut task_state = TaskState::get();
+        // Drop only requests whose operation CQE has arrived. Do not wait
+        // for unrelated I/O, which may have no future left to cancel it.
+        while task_state.abandoned_io != [0, 0] {
+            if task_state.abandoned_io[1] != 0 {
+                task_state = enter_and_complete_io(task_state, 0, true);
+            }
+            if task_state.abandoned_io[0] != 0 {
+                let want = usize::from(task_state.abandoned_io[1] == 0);
+                task_state = enter_and_complete_io(task_state, want, false);
+            }
+        }
         let old_state = std::mem::take(&mut *task_state);
         drop(task_state);
         drop(old_state);

@@ -115,6 +115,7 @@ enum CompletionState {
         activity_id: Uuid,
         tag: u32,
         canceled: bool,
+        abandoned: bool,
     },
     /// The I/O is completed
     Completed {

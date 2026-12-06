@@ -486,6 +486,9 @@ pub struct TaskState {
     // Statistics for this thread (TODO replace with trace buffer analysis)
     pub stats: URingStats,
 
+    // Dropped futures that still need their operation CQE, by ring (normal, IOPOLL).
+    pub(crate) abandoned_io: [usize; 2],
+
     // sum, count, min, max of duration of enter calls without wait
     pub enter_stats: EnterStats,
 
@@ -550,6 +553,7 @@ impl TaskState {
             ring_poll,
             trace_buffer: TraceBuffer::default(),
             stats: URingStats::new(),
+            abandoned_io: [0; 2],
             enter_stats: EnterStats::new(),
             enter_stats_wait: EnterStats::new(),
             current_task: None,
