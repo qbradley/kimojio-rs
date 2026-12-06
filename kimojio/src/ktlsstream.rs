@@ -724,25 +724,12 @@ mod tests {
         ktls_io::SUBMISSIONS.replace(Some(Vec::new()));
         {
             let bytes = vec![b'x'; 2 * 1024 * 1024];
-            let limit = deadline();
-            let mut write = std::pin::pin!(client.write(&bytes, limit));
-            loop {
-                assert!(futures::poll!(&mut write).is_pending());
-                if ktls_io::SUBMISSIONS.with_borrow(|entries| {
-                    entries
-                        .as_ref()
-                        .unwrap()
-                        .iter()
-                        .any(|entry| is_opcode(entry, opcode::PollAdd::CODE))
-                }) {
-                    break;
-                }
-                assert!(
-                    Instant::now() < limit.unwrap(),
-                    "write never waited for readiness"
-                );
-                crate::operations::nop().await.unwrap();
-            }
+            let write = std::pin::pin!(client.write(&bytes, deadline()));
+            let grace = std::pin::pin!(crate::operations::sleep(Duration::from_millis(100)));
+            assert!(matches!(
+                futures::future::select(write, grace).await,
+                futures::future::Either::Right(_)
+            ));
         }
         assert!(
             ktls_io::SUBMISSIONS

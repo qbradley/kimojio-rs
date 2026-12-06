@@ -141,7 +141,7 @@ impl Message {
         };
         if request_type == Some(RequestType::ApplicationData) {
             return opcode::Send::new(fd, bytes, len as u32)
-                .flags(SendFlags::DONTWAIT | SendFlags::NOSIGNAL)
+                .flags(SendFlags::NOSIGNAL)
                 .build();
         }
 
@@ -162,11 +162,9 @@ impl Message {
         // Finish initializing the header before handing out a pointer to it.
         let header = &raw mut self.header;
         match request_type {
-            None => opcode::RecvMsg::new(fd, header)
-                .flags(RecvFlags::DONTWAIT)
-                .build(),
+            None => opcode::RecvMsg::new(fd, header).build(),
             Some(RequestType::Explicit(_)) => opcode::SendMsg::new(fd, header)
-                .flags(SendFlags::DONTWAIT | SendFlags::NOSIGNAL)
+                .flags(SendFlags::NOSIGNAL)
                 .build(),
             Some(RequestType::ApplicationData) => unreachable!(),
         }
