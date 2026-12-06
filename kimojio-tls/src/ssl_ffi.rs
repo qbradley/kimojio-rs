@@ -1,24 +1,14 @@
 // Copyright (c) Microsoft Corporation.
 // Licensed under the MIT License.
 
-//! OpenSSL operations shared by native, worker, and buffered TLS transports.
+//! OpenSSL operations shared by socket and buffered TLS transports.
 
 #![deny(unsafe_op_in_unsafe_fn, clippy::undocumented_unsafe_blocks)]
 
 use super::{Response, TlsServerInner, Transport, c_int_len, ffi, ssl_io_response_from_error};
-#[cfg(not(target_os = "linux"))]
-use super::{TlsServerError, get_ssl_error};
-#[cfg(not(target_os = "linux"))]
-use foreign_types_shared::ForeignType;
 use foreign_types_shared::ForeignTypeRef;
-#[cfg(not(target_os = "linux"))]
-use openssl::ssl::Ssl;
 use openssl::ssl::SslRef;
-#[cfg(not(target_os = "linux"))]
-use std::os::fd::{AsRawFd, OwnedFd};
 use std::os::raw::c_int;
-#[cfg(not(target_os = "linux"))]
-use std::ptr::NonNull;
 use std::ptr::null_mut;
 
 unsafe extern "C" {
@@ -39,52 +29,6 @@ pub(super) fn configure_socket(ssl: &mut SslRef) {
             null_mut(),
         )
     };
-}
-
-#[cfg(not(target_os = "linux"))]
-pub(super) struct NativeSocket {
-    // The SSL owns the socket BIO and must drop before the descriptor.
-    ssl: Ssl,
-    fd: OwnedFd,
-}
-
-#[cfg(not(target_os = "linux"))]
-impl NativeSocket {
-    pub(super) fn new(ssl: Ssl, fd: OwnedFd) -> Result<Self, TlsServerError> {
-        // SAFETY: fd is open; BIO_NOCLOSE (0) leaves ownership with fd.
-        let bio = unsafe { ffi::BIO_new_socket(fd.as_raw_fd(), 0) };
-        let bio = NonNull::new(bio).ok_or_else(|| TlsServerError::TlsError(get_ssl_error()))?;
-        // SAFETY: ssl is live and takes ownership of the one BIO reference.
-        // The API accepts the same newly allocated BIO for read and write.
-        unsafe { ffi::SSL_set_bio(ssl.as_ptr(), bio.as_ptr(), bio.as_ptr()) };
-        Ok(Self { ssl, fd })
-    }
-
-    pub(super) fn ssl(&self) -> &SslRef {
-        &self.ssl
-    }
-
-    pub(super) fn fd(&self) -> &OwnedFd {
-        &self.fd
-    }
-
-    pub(super) fn offload(&self) -> (bool, bool) {
-        // BIO_get_ktls_send/recv are macros over these BIO_ctrl commands.
-        const GET_KTLS_SEND: c_int = 73;
-        const GET_KTLS_RECV: c_int = 76;
-        let ssl = self.ssl.as_ptr();
-        // SAFETY: ssl is live and owns its write BIO.
-        let write_bio = unsafe { ffi::SSL_get_wbio(ssl) };
-        // SAFETY: ssl is live and owns its read BIO.
-        let read_bio = unsafe { ffi::SSL_get_rbio(ssl) };
-        // SAFETY: a nonnull write BIO stays live through the call; this query takes no pointer.
-        let tx = !write_bio.is_null()
-            && unsafe { ffi::BIO_ctrl(write_bio, GET_KTLS_SEND, 0, null_mut()) > 0 };
-        // SAFETY: a nonnull read BIO stays live through the call; this query takes no pointer.
-        let rx = !read_bio.is_null()
-            && unsafe { ffi::BIO_ctrl(read_bio, GET_KTLS_RECV, 0, null_mut()) > 0 };
-        (tx, rx)
-    }
 }
 
 fn clear_errors() {

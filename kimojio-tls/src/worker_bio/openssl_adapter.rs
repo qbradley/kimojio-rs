@@ -21,7 +21,6 @@ use std::ptr::{NonNull, null_mut};
 
 const BIO_TYPE_SOCKET: c_int = 5 | 0x0400 | 0x0100;
 const GET_KTLS_SEND: c_int = 73;
-pub(super) const CLEAR_TX_CTRL: c_int = 75;
 const GET_KTLS_RECV: c_int = 76;
 pub(super) const BIO_CTRL_DUP: c_int = 12;
 pub(super) const BIO_CTRL_EOF: c_int = ffi::BIO_CTRL_EOF;
@@ -33,7 +32,6 @@ const RETRY_WRITE: c_int = 0x0a;
 enum SocketControl {
     SendOffloaded = GET_KTLS_SEND,
     ReceiveOffloaded = GET_KTLS_RECV,
-    ClearTxControl = CLEAR_TX_CTRL,
 }
 
 unsafe extern "C" {
@@ -205,10 +203,6 @@ impl NativeBio {
 
     pub(super) fn send_offloaded(&self) -> bool {
         self.ctrl_without_pointer(SocketControl::SendOffloaded) > 0
-    }
-
-    pub(super) fn clear_tx_control(&self) {
-        self.ctrl_without_pointer(SocketControl::ClearTxControl);
     }
 
     fn ctrl_without_pointer(&self, command: SocketControl) -> c_long {
@@ -465,7 +459,10 @@ impl WorkerSsl {
     }
 
     pub(super) fn test_ctrl(&self, command: c_int, num: c_long) -> c_long {
-        assert!(matches!(command, super::SET_TX_CTRL | BIO_CTRL_EOF | 105));
+        assert!(matches!(
+            command,
+            super::SET_TX_CTRL | super::CLEAR_TX_CTRL | BIO_CTRL_EOF | 105
+        ));
         // SAFETY: these commands accept a null pointer (105 is BIO_C_GET_FD).
         unsafe { self.wrapper().ctrl(command, num, null_mut()) }
     }

@@ -18,18 +18,12 @@ use openssl::{
 };
 use openssl_sys as ffi;
 use rustix_uring::Errno;
-#[cfg(not(target_os = "linux"))]
-use socket_sigpipe::SocketSigpipeGuard;
 
-#[cfg(target_os = "linux")]
 #[doc(hidden)]
 pub mod record_control;
-#[cfg(not(target_os = "linux"))]
-mod socket_sigpipe;
 mod ssl_ffi;
-#[cfg(target_os = "linux")]
 mod worker_bio;
-#[cfg(all(test, target_os = "linux"))]
+#[cfg(test)]
 mod worker_tests;
 
 /// A TLS record type from OpenSSL or the kernel.
@@ -227,18 +221,8 @@ enum Transport {
 
 struct SocketBio {
     // Drop SSL before the staging buffer it can still reference.
-    mode: SocketMode,
+    bio: worker_bio::WorkerSsl,
     write: RefCell<Option<SocketWrite>>,
-}
-
-enum SocketMode {
-    #[cfg(not(target_os = "linux"))]
-    Native {
-        socket: ssl_ffi::NativeSocket,
-        aborted: Cell<bool>,
-    },
-    #[cfg(target_os = "linux")]
-    Worker(worker_bio::WorkerSsl),
 }
 
 #[derive(Clone, Copy)]
@@ -571,21 +555,15 @@ impl TlsServer {
         }
         ssl_ffi::configure_socket(&mut ssl);
 
-        #[cfg(target_os = "linux")]
-        let mode = SocketMode::Worker(worker_bio::WorkerSsl::new(
+        let bio = worker_bio::WorkerSsl::new(
             ssl,
             socket,
             worker_bio::WorkerDirections::from_flags(read_worker, write_worker),
-        )?);
-        #[cfg(not(target_os = "linux"))]
-        let mode = {
-            let _ = (read_worker, write_worker);
-            native_socket_mode(ssl, socket)?
-        };
+        )?;
         Ok(TlsServer {
             inner: Box::new(TlsServerInner {
                 transport: Transport::Socket(SocketBio {
-                    mode,
+                    bio,
                     write: RefCell::new(None),
                 }),
                 state: Cell::new(TlsHandleState::Handshake),
@@ -603,14 +581,6 @@ impl TlsServer {
             TlsServerShared { inner },
         )
     }
-}
-
-#[cfg(not(target_os = "linux"))]
-fn native_socket_mode(ssl: Ssl, fd: OwnedFd) -> Result<SocketMode, TlsServerError> {
-    Ok(SocketMode::Native {
-        socket: ssl_ffi::NativeSocket::new(ssl, fd)?,
-        aborted: Cell::new(false),
-    })
 }
 
 macro_rules! impl_tls_server_methods {
@@ -727,79 +697,51 @@ impl TlsServerShared {
 }
 
 impl TlsServerInner {
-    #[cfg(target_os = "linux")]
     fn worker(&self) -> Option<&worker_bio::WorkerBio> {
         match &self.transport {
-            Transport::Socket(SocketBio {
-                mode: SocketMode::Worker(worker),
-                ..
-            }) => Some(worker.state()),
-            _ => None,
+            Transport::Socket(socket) => Some(socket.bio.state()),
+            Transport::Buffered { .. } => None,
         }
     }
 
     fn take_worker_read(&self) -> Option<(usize, WorkerCompletion<'_, ReceivedRecord>)> {
-        #[cfg(target_os = "linux")]
-        if let Some(worker) = self.worker() {
-            return worker.take_read().map(|len| {
-                (
-                    len,
-                    WorkerCompletion {
-                        owner: self,
-                        finish: Some(Self::finish_worker_read),
-                    },
-                )
-            });
-        }
-        None
+        let len = self.worker()?.take_read()?;
+        Some((
+            len,
+            WorkerCompletion {
+                owner: self,
+                finish: Some(Self::finish_worker_read),
+            },
+        ))
     }
 
     fn worker_directions(&self) -> (bool, bool) {
-        #[cfg(target_os = "linux")]
-        if let Some(worker) = self.worker() {
-            return worker.directions();
-        }
-        (false, false)
+        self.worker()
+            .map_or((false, false), worker_bio::WorkerBio::directions)
     }
 
-    #[cfg(target_os = "linux")]
     fn finish_worker_read(&self, result: Result<ReceivedRecord, Errno>) {
         self.worker().unwrap().finish_read(result);
     }
 
     fn take_worker_write(&self) -> Option<(WorkerWrite, WorkerCompletion<'_, usize>)> {
-        #[cfg(target_os = "linux")]
-        if let Some(worker) = self.worker() {
-            return worker.take_write().map(|request| {
-                (
-                    request,
-                    WorkerCompletion {
-                        owner: self,
-                        finish: Some(Self::finish_worker_write),
-                    },
-                )
-            });
-        }
-        None
+        let request = self.worker()?.take_write()?;
+        Some((
+            request,
+            WorkerCompletion {
+                owner: self,
+                finish: Some(Self::finish_worker_write),
+            },
+        ))
     }
 
-    #[cfg(target_os = "linux")]
     fn finish_worker_write(&self, result: Result<usize, Errno>) {
         self.worker().unwrap().finish_write(result);
     }
 
     fn abort_socket(&self) {
-        let Transport::Socket(socket) = &self.transport else {
-            return;
-        };
-        match &socket.mode {
-            #[cfg(not(target_os = "linux"))]
-            SocketMode::Native { socket, aborted } => {
-                aborted.set(true);
-                let _ = rustix::net::shutdown(socket.fd(), rustix::net::Shutdown::Both);
-            }
-            #[cfg(target_os = "linux")]
-            SocketMode::Worker(worker) => worker.state().abort(),
+        if let Some(worker) = self.worker() {
+            worker.abort();
         }
     }
 
@@ -812,30 +754,15 @@ impl TlsServerInner {
             .borrow()
             .as_ref()
             .is_some_and(|write| write.pending != 0)
+            || socket.bio.state().pending()
         {
-            self.abort_socket();
+            socket.bio.state().abort();
         }
-        #[cfg(target_os = "linux")]
-        if self.worker().is_some_and(|worker| worker.pending()) {
-            self.abort_socket();
-        }
-    }
-
-    #[cfg(not(target_os = "linux"))]
-    fn sigpipe_guard(&self) -> Result<Option<SocketSigpipeGuard>, TlsServerError> {
-        self.socket_bio_fd()
-            .map(|_| SocketSigpipeGuard::new())
-            .transpose()
     }
 
     fn socket_bio_fd(&self) -> Option<&OwnedFd> {
         match &self.transport {
-            Transport::Socket(socket) => match &socket.mode {
-                #[cfg(not(target_os = "linux"))]
-                SocketMode::Native { socket, .. } => Some(socket.fd()),
-                #[cfg(target_os = "linux")]
-                SocketMode::Worker(worker) => Some(worker.fd()),
-            },
+            Transport::Socket(socket) => Some(socket.bio.fd()),
             Transport::Buffered { .. } => None,
         }
     }
@@ -844,29 +771,18 @@ impl TlsServerInner {
         let Transport::Socket(socket) = &self.transport else {
             return (false, false);
         };
-        match &socket.mode {
-            #[cfg(not(target_os = "linux"))]
-            SocketMode::Native { socket, .. } => socket.offload(),
-            #[cfg(target_os = "linux")]
-            SocketMode::Worker(worker) => worker.offload(),
-        }
+        socket.bio.offload()
     }
 
     fn socket_error(&self) -> Option<Response> {
         let Transport::Socket(socket) = &self.transport else {
             return None;
         };
-        let aborted = match &socket.mode {
-            #[cfg(not(target_os = "linux"))]
-            SocketMode::Native { aborted, .. } => aborted.get(),
-            #[cfg(target_os = "linux")]
-            SocketMode::Worker(worker) => {
-                let state = worker.state();
-                state.update_handshake(worker.ssl().is_init_finished());
-                state.is_aborted()
-            }
-        };
-        aborted.then_some(Response::Fail(TlsServerError::Errno(Errno::PIPE)))
+        let state = socket.bio.state();
+        state.update_handshake(socket.bio.ssl().is_init_finished());
+        state
+            .is_aborted()
+            .then_some(Response::Fail(TlsServerError::Errno(Errno::PIPE)))
     }
 
     fn application_bio(&self) -> Option<&ApplicationBio> {
@@ -880,11 +796,6 @@ impl TlsServerInner {
         if let Some(error) = self.socket_error() {
             return error;
         }
-        #[cfg(not(target_os = "linux"))]
-        let _sigpipe = match self.sigpipe_guard() {
-            Ok(guard) => guard,
-            Err(error) => return Response::Fail(error),
-        };
         let Err((error, os_error)) = self.ssl_handshake() else {
             self.state.set(TlsHandleState::Started);
             return Response::Success(0);
@@ -912,12 +823,7 @@ impl TlsServerInner {
     fn get_ssl(&self) -> &SslRef {
         match &self.transport {
             Transport::Buffered { ssl, .. } => ssl,
-            Transport::Socket(socket) => match &socket.mode {
-                #[cfg(not(target_os = "linux"))]
-                SocketMode::Native { socket, .. } => socket.ssl(),
-                #[cfg(target_os = "linux")]
-                SocketMode::Worker(worker) => worker.ssl(),
-            },
+            Transport::Socket(socket) => socket.bio.ssl(),
         }
     }
 
@@ -925,11 +831,6 @@ impl TlsServerInner {
         if let Some(error) = self.socket_error() {
             return error;
         }
-        #[cfg(not(target_os = "linux"))]
-        let _sigpipe = match self.sigpipe_guard() {
-            Ok(guard) => guard,
-            Err(error) => return Response::Fail(error),
-        };
         match self.ssl_shutdown() {
             Ok(true) => Response::Success(1),
             Ok(false) if matches!(self.transport, Transport::Socket(_)) => {
@@ -950,11 +851,6 @@ impl TlsServerInner {
         if let Some(error) = self.socket_error() {
             return error;
         }
-        #[cfg(not(target_os = "linux"))]
-        let _sigpipe = match self.sigpipe_guard() {
-            Ok(guard) => guard,
-            Err(error) => return Response::Fail(error),
-        };
         match self.ssl_shutdown() {
             Ok(_) => Response::Success(0),
             Err((error, os_error)) => ssl_error_response(error, os_error),
@@ -969,11 +865,6 @@ impl TlsServerInner {
             return Response::Success(0);
         }
 
-        #[cfg(not(target_os = "linux"))]
-        let _sigpipe = match self.sigpipe_guard() {
-            Ok(guard) => guard,
-            Err(error) => return Response::Fail(error),
-        };
         self.ssl_read(buffer)
     }
 
@@ -1009,15 +900,6 @@ impl TlsServerInner {
             self.abort_socket_write();
             return Response::Fail(TlsServerError::Errno(Errno::INVAL));
         }
-        #[cfg(not(target_os = "linux"))]
-        let _sigpipe = match self.sigpipe_guard() {
-            Ok(guard) => guard,
-            Err(error) => {
-                drop(staging);
-                self.abort_socket_write();
-                return Response::Fail(error);
-            }
-        };
         // SAFETY: this handle drives SSL on one thread. The socket owns the
         // staging allocation, and keeps its pending prefix unchanged through
         // retries. SSL drops before the staging buffer, even after abort.

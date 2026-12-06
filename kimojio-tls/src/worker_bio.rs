@@ -37,6 +37,7 @@ use std::os::raw::{c_int, c_long};
 
 const SET_KTLS: c_int = 72;
 const SET_TX_CTRL: c_int = 74;
+const CLEAR_TX_CTRL: c_int = 75;
 const HEADER_LEN: usize = 5;
 const TAG_LEN: usize = 16;
 
@@ -363,7 +364,6 @@ impl WorkerBio {
     fn did_write(&self) {
         if matches!(self.request_type.get(), RequestType::Explicit(_)) {
             self.request_type.set(RequestType::ApplicationData);
-            self.native.clear_tx_control();
         }
     }
 
@@ -385,7 +385,7 @@ impl WorkerBio {
                 return Control::Reject(Errno::INVAL);
             }
         }
-        if command == SET_TX_CTRL || command == openssl_adapter::CLEAR_TX_CTRL {
+        if matches!(command, SET_TX_CTRL | CLEAR_TX_CTRL) {
             let next = if command == SET_TX_CTRL {
                 let Ok(byte) = u8::try_from(num) else {
                     return Control::Reject(Errno::INVAL);
@@ -399,6 +399,9 @@ impl WorkerBio {
                 return Control::Reject(Errno::INVAL);
             }
             self.request_type.set(next);
+            // Only this BIO writes. OpenSSL discards the set command's
+            // return value. Zero also matches the clear command in 3.0.
+            return Control::Return(0);
         }
         if command == openssl_adapter::BIO_CTRL_EOF && self.read_eof() {
             return Control::Return(1);
@@ -543,8 +546,13 @@ mod tests {
         assert_eq!(state.write_record(&[1, 0]), Ok(2));
         assert_eq!(state.request_type.get(), RequestType::ApplicationData);
 
+        fixture.ssl.test_ctrl(SET_TX_CTRL, 21);
+        fixture.ssl.test_ctrl(CLEAR_TX_CTRL, 0);
         assert_eq!(state.write_record(b"data"), Err(Errno::AGAIN));
-        state.take_write().unwrap();
+        assert_eq!(
+            state.take_write().unwrap().request_type,
+            RequestType::ApplicationData
+        );
         fixture.ssl.test_ctrl(SET_TX_CTRL, 21);
         assert!(state.is_aborted());
         assert!(state.take_write().is_none());
