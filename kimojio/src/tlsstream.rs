@@ -127,10 +127,17 @@ impl TlsIo for TlsServerShared {
 }
 
 impl TlsStream {
-    /// Creates an instance of TlsStream.
-    pub fn new_tlsstream(ssl: TlsServer, socket: OwnedFd) -> TlsStream {
-        let socket = Some(socket);
-        TlsStream { ssl, socket }
+    /// Creates a stream from a buffered TLS handle and its socket.
+    ///
+    /// Returns `EINVAL` if the TLS handle already owns a socket.
+    pub fn new_tlsstream(ssl: TlsServer, socket: OwnedFd) -> Result<TlsStream, Errno> {
+        if ssl.socket_bio_fd().is_some() {
+            return Err(Errno::INVAL);
+        }
+        Ok(TlsStream {
+            ssl,
+            socket: Some(socket),
+        })
     }
 
     /// Performs the client side of TLS handshake.
@@ -529,5 +536,27 @@ impl AsyncStreamWrite for TlsWriteStream {
 
     fn close(&mut self) -> impl Future<Output = Result<(), Errno>> {
         close_write_because(&self.socket, Ok(()))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::os::unix::net::UnixStream;
+
+    use openssl::ssl::{Ssl, SslContext, SslMethod};
+
+    use super::*;
+
+    #[test]
+    fn buffered_stream_rejects_socket_backed_tls() {
+        let context = SslContext::builder(SslMethod::tls()).unwrap().build();
+        let (socket, _peer) = UnixStream::pair().unwrap();
+        let duplicate = socket.try_clone().unwrap();
+        let ssl =
+            TlsServer::from_socket(Ssl::new(&context).unwrap(), socket.into(), false).unwrap();
+        assert!(matches!(
+            TlsStream::new_tlsstream(ssl, duplicate.into()),
+            Err(Errno::INVAL)
+        ));
     }
 }

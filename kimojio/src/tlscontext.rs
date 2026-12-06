@@ -35,7 +35,7 @@ impl TlsContext {
         deadline: Option<Instant>,
     ) -> Result<TlsStream, Errno> {
         let ssl = self.create_ssl(bufsize, true)?;
-        let mut server = TlsStream::new_tlsstream(ssl, socket);
+        let mut server = TlsStream::new_tlsstream(ssl, socket)?;
         server.server_side_handshake(deadline).await?;
         Ok(server)
     }
@@ -48,7 +48,7 @@ impl TlsContext {
         deadline: Option<Instant>,
     ) -> Result<TlsStream, Errno> {
         let ssl = self.create_ssl(bufsize, false)?;
-        let mut client = TlsStream::new_tlsstream(ssl, socket);
+        let mut client = TlsStream::new_tlsstream(ssl, socket)?;
         client.client_side_handshake(deadline).await?;
         Ok(client)
     }
