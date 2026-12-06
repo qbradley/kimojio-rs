@@ -175,7 +175,7 @@ impl Connection {
         let (write_worker, read_worker) = worker.worker_directions();
         match direction {
             Direction::Read if read_worker => {
-                let mut io = self.read_io.lock().await?;
+                let mut io = self.read_io.lock_with_deadline(deadline).await?;
                 let Some((read, claim)) = worker.take_worker_read() else {
                     // The other half serviced the same BIO request.
                     return Ok(());
@@ -188,7 +188,7 @@ impl Connection {
                 Ok(())
             }
             Direction::Write if write_worker => {
-                let mut io = self.write_io.lock().await?;
+                let mut io = self.write_io.lock_with_deadline(deadline).await?;
                 let Some((write, claim)) = worker.take_worker_write() else {
                     return Ok(());
                 };
@@ -819,5 +819,34 @@ mod tests {
             Err(Errno::TIME | Errno::TIMEDOUT)
         ));
         assert_eq!(client.try_read(&mut [0], None).await, Err(Errno::PIPE));
+    }
+
+    #[crate::test]
+    async fn ktls_worker_lock_contention_respects_deadline() {
+        let (client, _server) = pair(true, true, CipherMode::AesGcm).await;
+        let connection = client.connection().unwrap();
+        let offload = client.ktls_offload();
+        {
+            let mut socket = connection.socket.borrow_mut();
+            let tls = &mut socket.as_mut().unwrap().tls;
+            // Refresh the BIO's handshake state without consuming a record.
+            assert!(matches!(tls.read(&mut []), Response::Success(0)));
+            assert_eq!(tls.worker_directions(), (offload.tx, offload.rx));
+        }
+        for (offloaded, direction, lock) in [
+            (offload.rx, Direction::Read, &connection.read_io),
+            (offload.tx, Direction::Write, &connection.write_io),
+        ] {
+            if offloaded {
+                let _guard = lock.try_lock().unwrap();
+                let now = crate::clock_now();
+                let result = crate::operations::timeout_at(
+                    now + Duration::from_secs(2),
+                    connection.wait(direction, Some(now + Duration::from_millis(20))),
+                )
+                .await;
+                assert_eq!(result, Ok(Err(Errno::TIMEDOUT)));
+            }
+        }
     }
 }
