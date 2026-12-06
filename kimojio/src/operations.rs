@@ -563,9 +563,9 @@ pub(crate) async fn wait_socket_ready(
     let timeout = timeout_from_deadline(deadline)?;
     let fd = fd.as_raw_fd();
     let (events, io_type) = if writable {
-        (libc::POLLOUT, IOType::Write)
+        (libc::POLLOUT, IOType::WaitWritable)
     } else {
-        (libc::POLLIN, IOType::Read)
+        (libc::POLLIN, IOType::WaitReadable)
     };
     UnitFuture::new(
         opcode::PollAdd::new(Fd(fd), events as u32).build(),

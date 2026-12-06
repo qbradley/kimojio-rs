@@ -36,7 +36,7 @@ impl KTlsContext {
         }
     }
 
-    /// Lets io_uring kernel workers decrypt incoming records instead of the calling thread.
+    /// Sends offloaded receives to io_uring kernel workers.
     ///
     /// This setting uses `IOSQE_ASYNC` only when Linux handles receive offload.
     /// The default is `false`.
@@ -45,7 +45,7 @@ impl KTlsContext {
         self
     }
 
-    /// Lets io_uring kernel workers encrypt outgoing application records instead of the calling thread.
+    /// Sends offloaded application writes to io_uring kernel workers.
     ///
     /// This setting uses `IOSQE_ASYNC` only when Linux handles send offload.
     /// The default is `false`.
@@ -55,6 +55,8 @@ impl KTlsContext {
     }
 
     /// Performs a TLS client handshake on a connected TCP socket.
+    ///
+    /// Do not clear `O_NONBLOCK` through another descriptor for this socket.
     pub async fn client(
         &self,
         socket: OwnedFd,
@@ -64,6 +66,8 @@ impl KTlsContext {
     }
 
     /// Performs a TLS server handshake on an accepted TCP socket.
+    ///
+    /// Do not clear `O_NONBLOCK` through another descriptor for this socket.
     pub async fn server(
         &self,
         socket: OwnedFd,

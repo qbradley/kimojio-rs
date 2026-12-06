@@ -9,7 +9,9 @@ use openssl::asn1::Asn1Time;
 use openssl::hash::MessageDigest;
 use openssl::pkey::PKey;
 use openssl::rsa::Rsa;
-use openssl::ssl::{SslContext, SslMethod, SslStream, SslVersion};
+use openssl::ssl::{
+    ExtensionContext, SslContext, SslContextBuilder, SslMethod, SslStream, SslVersion,
+};
 use openssl::x509::{X509, X509NameBuilder};
 use std::io::{Read, Write};
 use std::net::{TcpListener, TcpStream};
@@ -70,14 +72,14 @@ fn recv_record(fd: &OwnedFd, bytes: &mut Vec<u8>) -> Result<ReceivedRecord, Errn
     #[allow(clippy::unnecessary_cast)]
     let control_len = msg.msg_controllen as usize;
     let record_type = control.received(control_len)?;
-    bytes.truncate(amount);
     Ok(ReceivedRecord::Record {
         bytes: std::mem::take(bytes),
+        len: amount,
         record_type,
     })
 }
 
-fn server_context(version: SslVersion) -> openssl::ssl::SslContext {
+fn server_context(version: SslVersion) -> SslContextBuilder {
     let key = PKey::from_rsa(Rsa::generate(2048).unwrap()).unwrap();
     let mut name = X509NameBuilder::new().unwrap();
     name.append_entry_by_text("CN", "localhost").unwrap();
@@ -97,7 +99,7 @@ fn server_context(version: SslVersion) -> openssl::ssl::SslContext {
     context.set_private_key(&key).unwrap();
     context.set_min_proto_version(Some(version)).unwrap();
     context.set_max_proto_version(Some(version)).unwrap();
-    context.build()
+    context
 }
 
 /// Complete requests with the same Linux ancillary ABI the runtime uses. These
@@ -105,21 +107,26 @@ fn server_context(version: SslVersion) -> openssl::ssl::SslContext {
 fn service_workers(tls: &TlsServer, reads: &mut usize, writes: &mut usize) {
     let fd = tls.socket_bio_fd().unwrap();
     if let Some((request, claim)) = tls.take_worker_write() {
+        assert_ne!(
+            request.request_type(),
+            RequestType::Explicit(RecordType::HANDSHAKE)
+        );
         *writes += 1;
         let deadline = Instant::now() + Duration::from_secs(5);
         loop {
             let result = send_record(fd, &request);
             if result != Err(Errno::AGAIN) {
-                claim.complete(result);
+                claim.complete((request, result));
                 break;
             }
             assert!(Instant::now() < deadline, "worker send timed out");
             std::thread::sleep(Duration::from_millis(1));
         }
     }
-    if let Some((length, claim)) = tls.take_worker_read() {
+    if let Some((read, claim)) = tls.take_worker_read() {
         *reads += 1;
-        let mut bytes = vec![0; length];
+        let mut bytes = read.buffer;
+        bytes.resize(read.max_len, 0);
         let deadline = Instant::now() + Duration::from_secs(5);
         loop {
             match recv_record(fd, &mut bytes) {
@@ -169,6 +176,104 @@ fn request_key_update(ssl: &SslRef) {
     assert_eq!(unsafe { SSL_key_update(ssl.as_ptr(), 1) }, 1);
 }
 
+fn configure_fragmented_ticket(context: &mut SslContextBuilder) {
+    context.set_num_tickets(0).unwrap();
+    // Pad outside the encrypted ticket so each continuation starts with a
+    // known byte. Linux 6.18 mistakes a continuation starting with 24 for KeyUpdate.
+    context
+        .add_custom_ext(
+            0xff00,
+            ExtensionContext::TLS1_3_NEW_SESSION_TICKET,
+            |_, _, _| Ok(Some([b'T'; 2048])),
+            |_, _, _, _| Ok(()),
+        )
+        .unwrap();
+    const SET_MAX_SEND_FRAGMENT: c_int = 52;
+    // SAFETY: the context is live. This command uses only the integer size.
+    let result =
+        unsafe { ffi::SSL_CTX_ctrl(context.as_ptr(), SET_MAX_SEND_FRAGMENT, 512, null_mut()) };
+    assert_eq!(result, 1);
+}
+
+#[test]
+fn worker_read_delivers_fragmented_post_handshake_ticket() {
+    unsafe extern "C" {
+        fn SSL_new_session_ticket(ssl: *mut ffi::SSL) -> c_int;
+    }
+    let mut context = server_context(SslVersion::TLS1_3);
+    configure_fragmented_ticket(&mut context);
+    let ssl = Ssl::new(&context.build()).unwrap();
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let socket = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+    let (peer, _) = listener.accept().unwrap();
+    peer.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+    peer.set_write_timeout(Some(Duration::from_secs(5)))
+        .unwrap();
+    let server = std::thread::spawn(move || {
+        let mut peer = SslStream::new(ssl, peer).unwrap();
+        peer.accept().unwrap();
+        peer.read_exact(&mut [0]).unwrap();
+        // SAFETY: the established server SSL is live and confined to this thread.
+        assert_eq!(unsafe { SSL_new_session_ticket(peer.ssl().as_ptr()) }, 1);
+        peer.write_all(b"after ticket").unwrap();
+        let mut reply = [0];
+        peer.read_exact(&mut reply).unwrap();
+        assert_eq!(reply, *b"!");
+    });
+
+    let mut context = SslContext::builder(SslMethod::tls_client()).unwrap();
+    context.set_ciphersuites("TLS_AES_128_GCM_SHA256").unwrap();
+    let ssl = Ssl::new(&context.build()).unwrap();
+    let mut tls = TlsServer::from_worker_socket(ssl, socket.into(), false, true, false).unwrap();
+    let (mut reads, mut writes) = (0, 0);
+    drive(
+        &mut tls,
+        TlsServer::client_side_handshake,
+        &mut reads,
+        &mut writes,
+    )
+    .unwrap();
+    let (_, rx) = tls.ktls_offload();
+    if std::env::var_os("KIMOJIO_REQUIRE_KTLS").is_some() {
+        assert!(rx, "expected RX offload");
+    }
+    drive(&mut tls, |tls| tls.write(b"?"), &mut reads, &mut writes).unwrap();
+    let mut output = [0; 12];
+    let mut read_while_processing_ticket = false;
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let amount = loop {
+        match tls.read(&mut output) {
+            Response::Success(amount) => break amount,
+            Response::WantRead | Response::WantWrite => {
+                let before = reads;
+                service_workers(&tls, &mut reads, &mut writes);
+                read_while_processing_ticket |= reads > before && !tls.get_ssl().is_init_finished();
+                assert!(
+                    Instant::now() < deadline,
+                    "fragmented ticket stalled the read"
+                );
+                std::thread::sleep(Duration::from_millis(1));
+            }
+            Response::Fail(error) => {
+                panic!(
+                    "read failed after ticket ({reads} worker reads): {error:?}; socket errno: {}",
+                    std::io::Error::last_os_error(),
+                )
+            }
+            Response::Eof => panic!("unexpected EOF"),
+        }
+    };
+    assert_eq!(&output[..amount], b"after ticket");
+    if rx {
+        assert!(
+            read_while_processing_ticket,
+            "the ticket did not cross a worker read"
+        );
+    }
+    drive(&mut tls, |tls| tls.write(b"!"), &mut reads, &mut writes).unwrap();
+    server.join().unwrap();
+}
+
 #[test]
 fn worker_bio_callbacks_survive_moving_the_unique_owner() {
     let (socket, mut peer) = std::os::unix::net::UnixStream::pair().unwrap();
@@ -189,7 +294,7 @@ fn worker_bio_callbacks_survive_moving_the_unique_owner() {
 
 #[test]
 fn worker_key_update_matches_direct_socket_io() {
-    let server_context = server_context(SslVersion::TLS1_3);
+    let server_context = server_context(SslVersion::TLS1_3).build();
     let mut baseline = None;
     for workers in [false, true] {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
@@ -228,6 +333,7 @@ fn worker_key_update_matches_direct_socket_io() {
         .unwrap();
         let offload = tls.ktls_offload();
         drive(&mut tls, |tls| tls.write(b"?"), &mut reads, &mut writes).unwrap();
+        assert_eq!(writes > 0, workers && offload.0, "application TX");
         let deadline = Instant::now() + Duration::from_secs(5);
         let mut output = [0; 7];
         let outcome = loop {
@@ -255,6 +361,14 @@ fn worker_key_update_matches_direct_socket_io() {
         };
         eprintln!("KeyUpdate workers={workers} offload={offload:?}: {outcome}");
         let succeeded = outcome == "success";
+        assert_eq!(reads > 0, workers && offload.1, "RX");
+        if !workers {
+            assert_eq!(writes, 0);
+        }
+        if std::env::var_os("KIMOJIO_REQUIRE_KTLS").is_some() {
+            assert_eq!(offload, (true, true));
+            assert!(succeeded, "KeyUpdate failed: {outcome}");
+        }
         if succeeded {
             assert_eq!(
                 drive(&mut tls, |tls| tls.write(b"!"), &mut reads, &mut writes).unwrap(),

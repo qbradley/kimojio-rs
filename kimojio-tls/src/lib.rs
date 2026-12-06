@@ -57,21 +57,40 @@ pub enum RequestType {
 
 /// An owned kTLS plaintext send requested by OpenSSL.
 pub struct WorkerWrite {
-    pub bytes: Vec<u8>,
-    pub request_type: RequestType,
+    bytes: Vec<u8>,
+    request_type: RequestType,
+}
+
+impl WorkerWrite {
+    pub fn bytes(&self) -> &[u8] {
+        &self.bytes
+    }
+
+    pub fn request_type(&self) -> RequestType {
+        self.request_type
+    }
+}
+
+/// A pending receive and the storage available for its plaintext.
+pub struct WorkerRead {
+    pub max_len: usize,
+    pub buffer: Vec<u8>,
 }
 
 /// Plaintext and its record type, or the end of the socket receive stream.
 pub enum ReceivedRecord {
     Eof,
-    /// Contains the payload without a TLS record header. The payload can be empty.
+    /// Contains `len` bytes of plaintext followed by unused buffer space.
     Record {
         bytes: Vec<u8>,
+        len: usize,
         record_type: RecordType,
     },
 }
 
-type FinishWorker<T> = fn(&TlsServerInner, Result<T, Errno>);
+type FinishWorker<T> = fn(&TlsServerInner, T);
+type ReadClaim<'a> = WorkerCompletion<'a, Result<ReceivedRecord, Errno>>;
+type WriteClaim<'a> = WorkerCompletion<'a, (WorkerWrite, Result<usize, Errno>)>;
 
 /// A claim on one worker request. Dropping it without a result aborts its socket.
 #[must_use]
@@ -82,7 +101,7 @@ pub struct WorkerCompletion<'a, T> {
 
 impl<T> WorkerCompletion<'_, T> {
     /// Delivers the result to the BIO that issued the request.
-    pub fn complete(mut self, result: Result<T, Errno>) {
+    pub fn complete(mut self, result: T) {
         let finish = self.finish.take().expect("worker claim already completed");
         finish(self.owner, result);
     }
@@ -524,6 +543,7 @@ impl TlsServer {
     /// The handle owns the socket. OpenSSL 3 enables kTLS when the kernel,
     /// OpenSSL build, and negotiated cipher support it; otherwise OpenSSL
     /// encrypts and decrypts in userspace. The context is not modified.
+    /// Do not clear `O_NONBLOCK` through another descriptor for this socket.
     pub fn from_socket(
         ssl: Ssl,
         socket: OwnedFd,
@@ -537,6 +557,7 @@ impl TlsServer {
     /// After the handshake, opted-in, actively offloaded directions expose
     /// owned requests through `take_worker_read` and `take_worker_write`.
     /// Handshakes and unsupported directions use synchronous nonblocking I/O.
+    /// Do not clear `O_NONBLOCK` through another descriptor for this socket.
     pub fn from_worker_socket(
         mut ssl: Ssl,
         socket: OwnedFd,
@@ -612,17 +633,15 @@ macro_rules! impl_tls_server_methods {
                 self.inner.worker_directions()
             }
 
-            /// Claims a pending read and returns its maximum plaintext length.
+            /// Claims a pending read and returns its maximum plaintext length and buffer.
             /// Retry `EAGAIN` before completing the claim.
-            pub fn take_worker_read(
-                &self,
-            ) -> Option<(usize, WorkerCompletion<'_, ReceivedRecord>)> {
+            pub fn take_worker_read(&self) -> Option<(WorkerRead, ReadClaim<'_>)> {
                 self.inner.take_worker_read()
             }
 
             /// Claims a pending plaintext send. Send control records atomically.
-            /// Keep the bytes and ancillary storage alive until the kernel completes the send.
-            pub fn take_worker_write(&self) -> Option<(WorkerWrite, WorkerCompletion<'_, usize>)> {
+            /// Return the original request with the result once the kernel no longer uses it.
+            pub fn take_worker_write(&self) -> Option<(WorkerWrite, WriteClaim<'_>)> {
                 self.inner.take_worker_write()
             }
 
@@ -704,10 +723,14 @@ impl TlsServerInner {
         }
     }
 
-    fn take_worker_read(&self) -> Option<(usize, WorkerCompletion<'_, ReceivedRecord>)> {
-        let len = self.worker()?.take_read()?;
+    fn take_worker_read(&self) -> Option<(WorkerRead, ReadClaim<'_>)> {
+        let worker = self.worker()?;
+        let max_len = worker.take_read()?;
         Some((
-            len,
+            WorkerRead {
+                max_len,
+                buffer: worker.take_read_buffer(),
+            },
             WorkerCompletion {
                 owner: self,
                 finish: Some(Self::finish_worker_read),
@@ -724,7 +747,7 @@ impl TlsServerInner {
         self.worker().unwrap().finish_read(result);
     }
 
-    fn take_worker_write(&self) -> Option<(WorkerWrite, WorkerCompletion<'_, usize>)> {
+    fn take_worker_write(&self) -> Option<(WorkerWrite, WriteClaim<'_>)> {
         let request = self.worker()?.take_write()?;
         Some((
             request,
@@ -735,8 +758,8 @@ impl TlsServerInner {
         ))
     }
 
-    fn finish_worker_write(&self, result: Result<usize, Errno>) {
-        self.worker().unwrap().finish_write(result);
+    fn finish_worker_write(&self, (request, result): (WorkerWrite, Result<usize, Errno>)) {
+        self.worker().unwrap().finish_write(request, result);
     }
 
     fn abort_socket(&self) {
@@ -754,7 +777,7 @@ impl TlsServerInner {
             .borrow()
             .as_ref()
             .is_some_and(|write| write.pending != 0)
-            || socket.bio.state().pending()
+            || socket.bio.state().write_pending()
         {
             socket.bio.state().abort();
         }
@@ -853,6 +876,9 @@ impl TlsServerInner {
         }
         match self.ssl_shutdown() {
             Ok(_) => Response::Success(0),
+            Err((ffi::SSL_ERROR_ZERO_RETURN, _)) => {
+                Response::Fail(TlsServerError::Errno(Errno::PIPE))
+            }
             Err((error, os_error)) => ssl_error_response(error, os_error),
         }
     }
@@ -889,12 +915,16 @@ impl TlsServerInner {
             return Response::Success(0);
         }
         let write = staging.get_or_insert_with(|| SocketWrite {
-            buffer: vec![0; 16 * 1024].into_boxed_slice(),
+            buffer: Box::default(),
             pending: 0,
         });
         if write.pending == 0 {
-            write.pending = buffer.len().min(write.buffer.len());
-            write.buffer[..write.pending].copy_from_slice(&buffer[..write.pending]);
+            write.pending = buffer.len().min(16 * 1024);
+            if write.pending > write.buffer.len() {
+                write.buffer = buffer[..write.pending].into();
+            } else {
+                write.buffer[..write.pending].copy_from_slice(&buffer[..write.pending]);
+            }
         } else if buffer.get(..write.pending) != Some(&write.buffer[..write.pending]) {
             drop(staging);
             self.abort_socket_write();
@@ -1089,9 +1119,29 @@ mod tests {
         );
         drop(read);
         drop(write);
-        assert!(rustix::fs::fcntl_getfl(clone.socket_bio_fd().unwrap()).is_ok());
+        assert_split_socket_usable(&clone, &mut peer);
         drop(clone);
         assert_eq!(std::io::Read::read(&mut peer, &mut [0]).unwrap(), 0);
+    }
+
+    pub(super) fn assert_split_socket_usable(
+        tls: &TlsServerShared,
+        peer: &mut std::os::unix::net::UnixStream,
+    ) {
+        use rustix::net::{RecvFlags, SendFlags, recv, send};
+        use std::io::{Read, Write};
+        let timeout = Some(std::time::Duration::from_secs(2));
+        peer.set_read_timeout(timeout).unwrap();
+        peer.set_write_timeout(timeout).unwrap();
+
+        let fd = tls.socket_bio_fd().unwrap();
+        let mut byte = [0];
+        assert_eq!(send(fd, b"a", SendFlags::NOSIGNAL), Ok(1));
+        peer.read_exact(&mut byte).unwrap();
+        assert_eq!(byte, *b"a");
+        peer.write_all(b"b").unwrap();
+        assert_eq!(recv(fd, &mut byte, RecvFlags::DONTWAIT), Ok((1, 1)));
+        assert_eq!(byte, *b"b");
     }
 
     #[test]
@@ -1117,6 +1167,12 @@ mod tests {
     fn mismatched_socket_write_retry_aborts_connection() {
         let (mut server, _peer) = test_socket_server(false);
         assert!(matches!(server.write(b"first"), Response::WantRead));
+        let crate::Transport::Socket(socket) = &server.inner.transport else {
+            unreachable!();
+        };
+        let staging = socket.write.borrow();
+        assert_eq!(staging.as_ref().unwrap().buffer.len(), b"first".len());
+        drop(staging);
         assert!(matches!(
             server.write(b"other"),
             Response::Fail(TlsServerError::Errno(Errno::INVAL))

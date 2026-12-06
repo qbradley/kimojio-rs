@@ -184,6 +184,13 @@ fn process_completions(
 
         // Resource destructors and wakers can re-enter TaskState.
         let task_state_ref = task_state.into_inner();
+        #[cfg(feature = "tls")]
+        if let Some(completion) = &released
+            && let crate::CompletionResources::OwnedRequest(request) = &completion.owned_resources
+        {
+            let request = request.borrow_mut().take();
+            drop(request);
+        }
         drop(released);
         waker.wake();
         task_state = task_state_ref.borrow_mut();

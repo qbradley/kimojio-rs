@@ -347,13 +347,14 @@ unsafe extern "C" fn read(bio: *mut ffi::BIO, output: *mut c_char, len: c_int) -
         unsafe { std::slice::from_raw_parts_mut(output.cast::<MaybeUninit<u8>>(), len as usize) };
     if state.use_read_worker() {
         let result = state.read_record(output.len()).map(|record| {
-            let Some(PlainRecord { header, bytes }) = record else {
+            let Some(PlainRecord { header, bytes, len }) = record else {
                 return 0;
             };
-            let written = header.len() + bytes.len();
+            let written = header.len() + len;
             let (header_out, payload_out) = output[..written].split_at_mut(header.len());
             header_out.write_copy_of_slice(&header);
-            payload_out.write_copy_of_slice(&bytes);
+            payload_out.write_copy_of_slice(&bytes[..len]);
+            state.recycle_read(bytes);
             written
         });
         return bio.0.result(result, RETRY_READ);

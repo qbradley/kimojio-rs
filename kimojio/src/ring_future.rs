@@ -231,6 +231,8 @@ impl<T: Unpin, C: MakeResult<T>> RingFuture<'_, T, C> {
                         .into(),
                 ];
 
+                #[cfg(all(test, feature = "tls"))]
+                crate::ktls_io::observe_submission(&entries[0]);
                 if !iopoll {
                     ring.submit(&entries[0..entry_count]);
                     stats.increment_in_flight_io(entry_count as u64)
@@ -310,13 +312,15 @@ impl<T: Unpin, C: MakeResult<T>> RingFuture<'_, T, C> {
 // Keep the allocation at a stable address without materializing another Box
 // or reference while the kernel holds pointers into it.
 #[cfg(feature = "tls")]
-pub(crate) struct OwnedRequest(NonNull<dyn Any>);
+pub(crate) struct OwnedRequest {
+    ptr: NonNull<dyn Any>,
+}
 
 #[cfg(feature = "tls")]
 impl OwnedRequest {
     #[deny(clippy::undocumented_unsafe_blocks)]
     fn into_box(self) -> Box<dyn Any> {
-        let ptr = self.0;
+        let ptr = self.ptr;
         std::mem::forget(self);
         // SAFETY: this is the unique allocation from Box::into_raw. The
         // operation CQE has arrived, so the kernel no longer uses it and
@@ -332,7 +336,7 @@ impl Drop for OwnedRequest {
         // SAFETY: this allocation came from Box::into_raw and has not been
         // reclaimed. Once submitted, the ring holds its owner through the
         // operation CQE, even if the future is canceled.
-        drop(unsafe { Box::from_raw(self.0.as_ptr()) });
+        drop(unsafe { Box::from_raw(self.ptr.as_ptr()) });
     }
 }
 
@@ -363,7 +367,7 @@ impl<R: 'static> OwnedRequestFuture<R> {
         entry: impl FnOnce(&mut R) -> rustix_uring::squeue::Entry,
     ) -> Self {
         let ptr = NonNull::new(Box::into_raw(request)).unwrap();
-        let owned = OwnedRequest(ptr);
+        let owned = OwnedRequest { ptr };
         // SAFETY: Box::into_raw transferred unique ownership of an initialized
         // R. The SQE has not been submitted and owned keeps R at a stable address.
         let entry = entry(unsafe { &mut *ptr.as_ptr() });
@@ -486,7 +490,20 @@ impl<'a, T: Unpin, C: MakeResult<T>> Drop for RingFuture<'a, T, C> {
                 }
                 CompletionState::Idle { .. } | CompletionState::Terminated => None,
             });
+            #[cfg(feature = "tls")]
+            let request = match &completion.owned_resources {
+                CompletionResources::OwnedRequest(request)
+                    if !completion
+                        .state
+                        .use_mut(|state| matches!(state, CompletionState::Submitted { .. })) =>
+                {
+                    request.borrow_mut().take()
+                }
+                _ => None,
+            };
             drop(task_state);
+            #[cfg(feature = "tls")]
+            drop(request);
             drop(abandoned);
         }
     }
@@ -657,8 +674,7 @@ mod test {
     }
 
     #[cfg(feature = "tls")]
-    #[crate::test]
-    async fn abandoned_owned_read_drops_request_after_cqe() {
+    async fn check_abandoned_owned_read(inject_fault: bool, complete_first: bool) {
         let (fd, _peer) = crate::pipe::bipipe();
         let dropped = Rc::new(std::cell::Cell::new(false));
         let mut read = Box::pin(submit_read(
@@ -670,15 +686,51 @@ mod test {
             rustix::net::RecvFlags::empty(),
         ));
         assert!(futures::poll!(read.as_mut()).is_pending());
+        if inject_fault {
+            #[cfg(feature = "fault_injection")]
+            {
+                operations::inject_fault(0, Errno::IO);
+                assert!(matches!(
+                    futures::poll!(read.as_mut()),
+                    std::task::Poll::Ready(Err(Errno::IO))
+                ));
+                assert!(!dropped.get());
+            }
+        }
+        if complete_first {
+            rustix::net::send(&_peer, b"k", rustix::net::SendFlags::empty()).unwrap();
+            drain_pending_io();
+            assert!(!dropped.get());
+        }
         drop(read);
-        assert!(!dropped.get());
+        assert_eq!(dropped.get(), complete_first);
+        drain_pending_io();
+        assert!(dropped.get());
+    }
 
+    #[cfg(feature = "tls")]
+    fn drain_pending_io() {
         // Drain the CQEs without creating another request that recycles the pool.
         let mut state = super::TaskState::get();
         while state.stats.in_flight_io.get() != 0 {
             state = super::submit_and_complete_io(state, false, false);
         }
-        assert!(dropped.get());
+    }
+
+    #[cfg(feature = "tls")]
+    #[crate::test]
+    async fn abandoned_owned_read_drops_request_inside_io_scope() {
+        operations::io_scope(async || {
+            check_abandoned_owned_read(false, false).await;
+            check_abandoned_owned_read(false, true).await;
+        })
+        .await;
+    }
+
+    #[cfg(all(feature = "tls", feature = "fault_injection"))]
+    #[crate::test]
+    async fn fault_after_owned_read_submission_retains_request_until_cqe() {
+        operations::io_scope(async || check_abandoned_owned_read(true, false).await).await;
     }
 
     async fn completion_result<T: Unpin, C: super::MakeResult<T>>(

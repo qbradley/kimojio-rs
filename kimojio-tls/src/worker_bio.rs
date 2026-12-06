@@ -12,10 +12,11 @@
 //! Each direction tracks one request from idle to requested, in flight, and
 //! complete. The callback asks OpenSSL to retry while the runtime performs the
 //! request. On retry, the BIO returns the result to OpenSSL. No callback buffer
-//! pointer leaves the BIO. The BIO keeps a copy of each write to match the
-//! retry by bytes and record type. For reads, it uses the kernel's record type
-//! to reconstruct the header that OpenSSL expects. Receive EOF ends worker
-//! reads without disabling writes.
+//! pointer leaves the BIO. A write moves its owned payload into the request.
+//! The BIO compares the returned bytes and record type before acknowledging
+//! the retry. For reads, it uses the kernel's record type to reconstruct the
+//! header that OpenSSL expects. Receive EOF ends worker reads without
+//! disabling writes.
 //!
 //! Outgoing handshake records, including TLS 1.3 KeyUpdate, bypass the worker.
 //! OpenSSL can install new send keys as soon as the handshake write succeeds.
@@ -44,6 +45,7 @@ const TAG_LEN: usize = 16;
 struct PlainRecord {
     header: [u8; HEADER_LEN],
     bytes: Vec<u8>,
+    len: usize,
 }
 
 enum Control {
@@ -52,21 +54,38 @@ enum Control {
     Reject(Errno),
 }
 
-enum Request<T, R> {
+enum Request<T, R, I = T> {
     Idle,
     Requested(T),
-    InFlight(T),
+    InFlight(I),
     Complete(T, R),
 }
 
-impl<T, R> Request<T, R> {
+impl<T, R, I> Request<T, R, I> {
     fn pending(&self) -> bool {
         !matches!(self, Self::Idle)
     }
 }
 
 type ReadResult = Result<ReceivedRecord, Errno>;
-type WriteRequest = Request<WorkerWrite, Result<usize, Errno>>;
+type WriteRequest = Request<WorkerWrite, Result<usize, Errno>, WriteIdentity>;
+
+#[derive(PartialEq, Eq)]
+struct WriteIdentity {
+    allocation: usize,
+    len: usize,
+    request_type: RequestType,
+}
+
+impl From<&WorkerWrite> for WriteIdentity {
+    fn from(write: &WorkerWrite) -> Self {
+        Self {
+            allocation: write.bytes.as_ptr().addr(),
+            len: write.bytes.len(),
+            request_type: write.request_type,
+        }
+    }
+}
 
 pub(super) enum WorkerDirections {
     Neither,
@@ -98,8 +117,22 @@ enum Receive {
     Eof,
 }
 
-type ReadWorker = RefCell<Receive>;
-type WriteWorker = RefCell<WriteRequest>;
+struct Worker<T> {
+    state: RefCell<T>,
+    spare: Cell<Vec<u8>>,
+}
+
+impl<T> Worker<T> {
+    fn new(state: T) -> Self {
+        Self {
+            state: RefCell::new(state),
+            spare: Cell::default(),
+        }
+    }
+}
+
+type ReadWorker = Worker<Receive>;
+type WriteWorker = Worker<WriteRequest>;
 
 enum Workers {
     Neither,
@@ -110,8 +143,8 @@ enum Workers {
 
 impl Workers {
     fn new(directions: WorkerDirections) -> Self {
-        let read = RefCell::new(Receive::Active(Request::Idle));
-        let write = RefCell::new(Request::Idle);
+        let read = Worker::new(Receive::Active(Request::Idle));
+        let write = Worker::new(Request::Idle);
         match directions {
             WorkerDirections::Neither => Self::Neither,
             WorkerDirections::Read => Self::Read(read),
@@ -172,33 +205,29 @@ impl WorkerBio {
         }
     }
 
-    pub(super) fn pending(&self) -> bool {
-        self.read_pending() || self.write_pending()
-    }
-
     fn read_pending(&self) -> bool {
         self.workers.read().is_some_and(
-            |state| matches!(&*state.borrow(), Receive::Active(request) if request.pending()),
+            |worker| matches!(&*worker.state.borrow(), Receive::Active(request) if request.pending()),
         )
     }
 
-    fn write_pending(&self) -> bool {
+    pub(super) fn write_pending(&self) -> bool {
         self.workers
             .write()
-            .is_some_and(|request| request.borrow().pending())
+            .is_some_and(|worker| worker.state.borrow().pending())
     }
 
     fn read_eof(&self) -> bool {
         self.workers
             .read()
-            .is_some_and(|state| matches!(*state.borrow(), Receive::Eof))
+            .is_some_and(|worker| matches!(*worker.state.borrow(), Receive::Eof))
     }
 
     pub(super) fn take_read(&self) -> Option<usize> {
         if self.is_aborted() {
             return None;
         }
-        let mut state = self.workers.read()?.borrow_mut();
+        let mut state = self.workers.read()?.state.borrow_mut();
         let Receive::Active(request) = &mut *state else {
             return None;
         };
@@ -209,14 +238,22 @@ impl WorkerBio {
         Some(length)
     }
 
+    pub(super) fn take_read_buffer(&self) -> Vec<u8> {
+        self.workers.read().unwrap().spare.take()
+    }
+
+    fn recycle_read(&self, bytes: Vec<u8>) {
+        self.workers.read().unwrap().spare.set(bytes);
+    }
+
     pub(super) fn finish_read(&self, result: ReadResult) {
         if self.is_aborted() {
             return;
         }
         if let Some(read) = self.workers.read() {
-            let mut state = read.borrow_mut();
+            let mut state = read.state.borrow_mut();
             if let Receive::Active(Request::InFlight(length)) = *state
-                && !matches!(&result, Ok(ReceivedRecord::Record { bytes, .. }) if bytes.len() > length)
+                && !matches!(&result, Ok(ReceivedRecord::Record { bytes, len, .. }) if *len > length || *len > bytes.len())
             {
                 *state = Receive::Active(Request::Complete(length, result));
                 return;
@@ -229,22 +266,18 @@ impl WorkerBio {
         if self.is_aborted() {
             return None;
         }
-        let mut write = self.workers.write()?.borrow_mut();
-        let Request::Requested(request) = &*write else {
+        let mut write = self.workers.write()?.state.borrow_mut();
+        if !matches!(*write, Request::Requested(_)) {
             return None;
-        };
-        let owned = WorkerWrite {
-            bytes: request.bytes.clone(),
-            request_type: request.request_type,
-        };
-        let previous = std::mem::replace(&mut *write, Request::Idle);
-        if let Request::Requested(request) = previous {
-            *write = Request::InFlight(request);
         }
-        Some(owned)
+        let Request::Requested(request) = std::mem::replace(&mut *write, Request::Idle) else {
+            unreachable!()
+        };
+        *write = Request::InFlight(WriteIdentity::from(&request));
+        Some(request)
     }
 
-    pub(super) fn finish_write(&self, result: Result<usize, Errno>) {
+    pub(super) fn finish_write(&self, request: WorkerWrite, result: Result<usize, Errno>) {
         if self.is_aborted() {
             return;
         }
@@ -252,9 +285,10 @@ impl WorkerBio {
             self.abort();
             return;
         };
-        let mut write = write.borrow_mut();
+        let mut write = write.state.borrow_mut();
         let previous = std::mem::replace(&mut *write, Request::Idle);
-        if let Request::InFlight(request) = previous
+        if let Request::InFlight(identity) = previous
+            && identity == WriteIdentity::from(&request)
             && result.as_ref().map_or(true, |&amount| {
                 amount <= request.bytes.len()
                     && (request.request_type == RequestType::ApplicationData
@@ -268,26 +302,33 @@ impl WorkerBio {
     }
 
     pub(super) fn directions(&self) -> (bool, bool) {
+        if self.is_aborted() {
+            return (false, false);
+        }
         (self.use_write_worker(), self.use_read_worker())
     }
 
     fn use_read_worker(&self) -> bool {
-        self.workers.read().is_some()
-            && self.lifecycle.get() == Lifecycle::Ready
-            && self.native.receive_offloaded()
+        self.workers.read().is_some_and(|worker| {
+            // A retry can enter OpenSSL's post-handshake state. Only a new
+            // read can choose between the worker and the native BIO.
+            !matches!(*worker.state.borrow(), Receive::Active(Request::Idle))
+                || (self.lifecycle.get() == Lifecycle::Ready && self.native.receive_offloaded())
+        })
     }
 
     fn use_write_worker(&self) -> bool {
         // OpenSSL can install TX keys as soon as it writes a KeyUpdate.
         // Send handshake records directly so that the write is not deferred.
-        self.workers.write().is_some()
-            && self.request_type.get() != RequestType::Explicit(RecordType::HANDSHAKE)
-            && self.lifecycle.get() == Lifecycle::Ready
-            && self.native.send_offloaded()
+        self.write_pending()
+            || (self.workers.write().is_some()
+                && self.request_type.get() != RequestType::Explicit(RecordType::HANDSHAKE)
+                && self.lifecycle.get() == Lifecycle::Ready
+                && self.native.send_offloaded())
     }
 
     fn read_record(&self, len: usize) -> Result<Option<PlainRecord>, Errno> {
-        let mut state = self.workers.read().ok_or(Errno::INVAL)?.borrow_mut();
+        let mut state = self.workers.read().ok_or(Errno::INVAL)?.state.borrow_mut();
         let Receive::Active(read) = &mut *state else {
             return Ok(None);
         };
@@ -305,11 +346,16 @@ impl WorkerBio {
                 let Request::Complete(_, result) = std::mem::replace(read, Request::Idle) else {
                     unreachable!()
                 };
-                let ReceivedRecord::Record { bytes, record_type } = result? else {
+                let ReceivedRecord::Record {
+                    bytes,
+                    len: amount,
+                    record_type,
+                } = result?
+                else {
                     *state = Receive::Eof;
                     return Ok(None);
                 };
-                if bytes.len() + HEADER_LEN > len {
+                if amount + HEADER_LEN > len {
                     self.abort();
                     return Err(Errno::INVAL);
                 }
@@ -317,31 +363,43 @@ impl WorkerBio {
                     record_type.as_byte(),
                     3,
                     3,
-                    (bytes.len() >> 8) as u8,
-                    bytes.len() as u8,
+                    (amount >> 8) as u8,
+                    amount as u8,
                 ];
-                Ok(Some(PlainRecord { header, bytes }))
+                Ok(Some(PlainRecord {
+                    header,
+                    bytes,
+                    len: amount,
+                }))
             }
         }
     }
 
     fn write_record(&self, input: &[u8]) -> Result<usize, Errno> {
-        let mut write = self.workers.write().ok_or(Errno::INVAL)?.borrow_mut();
+        let worker = self.workers.write().ok_or(Errno::INVAL)?;
+        let mut write = worker.state.borrow_mut();
         let request_type = self.request_type.get();
         match &*write {
             Request::Idle => {
+                let mut bytes = worker.spare.take();
+                bytes.clear();
+                bytes.extend_from_slice(input);
                 *write = Request::Requested(WorkerWrite {
-                    bytes: input.to_vec(),
+                    bytes,
                     request_type,
                 });
                 Err(Errno::AGAIN)
             }
-            Request::Requested(request)
-            | Request::InFlight(request)
-            | Request::Complete(request, _) => {
-                // No callback pointer survives the call. Compare owned contents
-                // and record intent so a different SSL operation cannot steal a
-                // completion (notably alerts racing an application write).
+            Request::InFlight(identity) => {
+                // The ring owns the bytes. Check their contents on retry
+                // after the CQE, before acknowledging any progress to SSL.
+                if identity.request_type != request_type || identity.len != input.len() {
+                    self.abort();
+                    return Err(Errno::INVAL);
+                }
+                Err(Errno::AGAIN)
+            }
+            Request::Requested(request) | Request::Complete(request, _) => {
                 if request.request_type != request_type || request.bytes != input {
                     self.abort();
                     return Err(Errno::INVAL);
@@ -349,10 +407,12 @@ impl WorkerBio {
                 if !matches!(*write, Request::Complete(..)) {
                     return Err(Errno::AGAIN);
                 }
-                let Request::Complete(_, result) = std::mem::replace(&mut *write, Request::Idle)
+                let Request::Complete(request, result) =
+                    std::mem::replace(&mut *write, Request::Idle)
                 else {
                     unreachable!()
                 };
+                worker.spare.set(request.bytes);
                 if result.is_ok() {
                     self.did_write();
                 }
@@ -424,8 +484,10 @@ mod tests {
         };
         let (header, bytes) = output.split_at_mut(HEADER_LEN);
         header.copy_from_slice(&record.header);
-        bytes[..record.bytes.len()].copy_from_slice(&record.bytes);
-        Ok(HEADER_LEN + record.bytes.len())
+        bytes[..record.len].copy_from_slice(&record.bytes[..record.len]);
+        let len = record.len;
+        state.recycle_read(record.bytes);
+        Ok(HEADER_LEN + len)
     }
 
     struct Fixture {
@@ -457,24 +519,60 @@ mod tests {
         assert_eq!(state.take_read(), Some(107));
         assert_eq!(state.take_read(), None);
         assert_eq!(read_record(state, &mut output), Err(Errno::AGAIN));
+        let bytes = b"alert".to_vec();
+        let allocation = bytes.as_ptr();
         state.finish_read(Ok(ReceivedRecord::Record {
-            bytes: b"alert".to_vec(),
+            bytes,
+            len: 5,
             record_type: RecordType::ALERT,
         }));
         assert_eq!(state.take_read(), None);
+        assert!(state.take_read_buffer().is_empty());
         assert_eq!(read_record(state, &mut output), Ok(10));
         assert_eq!(&output[..10], b"\x15\x03\x03\x00\x05alert");
         assert_eq!(read_record(state, &mut output), Err(Errno::AGAIN));
         assert_eq!(state.take_read(), Some(107));
+        let reused = state.take_read_buffer();
+        assert_eq!(reused.as_ptr(), allocation);
         state.finish_read(Ok(ReceivedRecord::Eof));
         assert_eq!(read_record(state, &mut output), Ok(0));
         assert_eq!(fixture.ssl.test_ctrl(openssl_adapter::BIO_CTRL_EOF, 0), 1);
         assert_eq!(read_record(state, &mut output), Ok(0));
         assert_eq!(state.take_read(), None);
         assert_eq!(state.write_record(b"reply"), Err(Errno::AGAIN));
-        assert_eq!(state.take_write().unwrap().bytes, b"reply");
-        state.finish_write(Ok(5));
+        let write = state.take_write().unwrap();
+        assert_eq!(write.bytes, b"reply");
+        state.finish_write(write, Ok(5));
         assert_eq!(state.write_record(b"reply"), Ok(5));
+    }
+
+    #[test]
+    fn pending_read_survives_handshake_refresh_and_write_cleanup() {
+        let context = SslContext::builder(SslMethod::tls()).unwrap().build();
+        let (socket, _peer) = UnixStream::pair().unwrap();
+        let ssl = Ssl::new(&context).unwrap();
+        let tls =
+            crate::TlsServer::from_worker_socket(ssl, socket.into(), false, true, true).unwrap();
+        let crate::Transport::Socket(socket) = &tls.inner.transport else {
+            unreachable!();
+        };
+        let state = socket.bio.state();
+        assert_eq!(state.read_record(64).err(), Some(Errno::AGAIN));
+        let (_, claim) = tls.take_worker_read().unwrap();
+        tls.abort_socket_write();
+        assert!(!state.is_aborted());
+        claim.complete(Ok(ReceivedRecord::Record {
+            bytes: b"ticket".to_vec(),
+            len: 6,
+            record_type: RecordType::HANDSHAKE,
+        }));
+        state.update_handshake(false);
+        assert_eq!(socket.bio.test_read(), 11);
+        assert!(!state.read_pending());
+
+        assert_eq!(state.write_record(b"pending"), Err(Errno::AGAIN));
+        tls.abort_socket_write();
+        assert!(state.is_aborted());
     }
 
     #[test]
@@ -491,6 +589,7 @@ mod tests {
         state.take_read().unwrap();
         state.finish_read(Ok(ReceivedRecord::Record {
             bytes: vec![0; 44],
+            len: 44,
             record_type: RecordType::APPLICATION_DATA,
         }));
         assert!(state.is_aborted());
@@ -509,11 +608,14 @@ mod tests {
         assert_eq!(request.request_type, RequestType::ApplicationData);
         assert!(state.take_write().is_none());
         assert_eq!(state.write_record(b"plaintext"), Err(Errno::AGAIN));
-        state.finish_write(Ok(3));
+        let allocation = request.bytes.as_ptr();
+        state.finish_write(request, Ok(3));
         assert_eq!(state.write_record(b"plaintext"), Ok(3));
         assert_eq!(state.write_record(b"intext"), Err(Errno::AGAIN));
-        assert_eq!(state.take_write().unwrap().bytes, b"intext");
-        state.finish_write(Err(Errno::PIPE));
+        let request = state.take_write().unwrap();
+        assert_eq!(request.bytes, b"intext");
+        assert_eq!(request.bytes.as_ptr(), allocation);
+        state.finish_write(request, Err(Errno::PIPE));
         assert_eq!(state.write_record(b"intext"), Err(Errno::PIPE));
     }
 
@@ -523,11 +625,12 @@ mod tests {
             let fixture = Fixture::new();
             let state = fixture.state();
             assert_eq!(state.write_record(b"one"), Err(Errno::AGAIN));
-            state.take_write().unwrap();
+            let request = state.take_write().unwrap();
             if complete {
-                state.finish_write(Ok(3));
+                state.finish_write(request, Ok(3));
             }
-            assert_eq!(state.write_record(b"two"), Err(Errno::INVAL));
+            let mismatch: &[u8] = if complete { b"two" } else { b"longer" };
+            assert_eq!(state.write_record(mismatch), Err(Errno::INVAL));
             assert!(state.is_aborted());
         }
     }
@@ -538,11 +641,12 @@ mod tests {
         let state = fixture.state();
         fixture.ssl.test_ctrl(SET_TX_CTRL, 21);
         assert_eq!(state.write_record(&[1, 0]), Err(Errno::AGAIN));
+        let request = state.take_write().unwrap();
         assert_eq!(
-            state.take_write().unwrap().request_type,
+            request.request_type,
             RequestType::Explicit(RecordType::ALERT)
         );
-        state.finish_write(Ok(2));
+        state.finish_write(request, Ok(2));
         assert_eq!(state.write_record(&[1, 0]), Ok(2));
         assert_eq!(state.request_type.get(), RequestType::ApplicationData);
 
@@ -575,7 +679,13 @@ mod tests {
     #[test]
     fn unsolicited_and_partial_control_completions_abort() {
         let fixture = Fixture::new();
-        fixture.state().finish_write(Ok(1));
+        fixture.state().finish_write(
+            WorkerWrite {
+                bytes: vec![0],
+                request_type: RequestType::ApplicationData,
+            },
+            Ok(1),
+        );
         assert!(fixture.state().is_aborted());
         let fixture = Fixture::new();
         fixture.state().finish_read(Err(Errno::AGAIN));
@@ -586,8 +696,8 @@ mod tests {
             .request_type
             .set(RequestType::Explicit(RecordType::ALERT));
         assert_eq!(fixture.state().write_record(&[1, 0]), Err(Errno::AGAIN));
-        fixture.state().take_write().unwrap();
-        fixture.state().finish_write(Ok(1));
+        let write = fixture.state().take_write().unwrap();
+        fixture.state().finish_write(write, Ok(1));
         assert!(fixture.state().is_aborted());
     }
 
@@ -621,6 +731,7 @@ mod tests {
         state.take_read().unwrap();
         state.finish_read(Ok(ReceivedRecord::Record {
             bytes: Vec::new(),
+            len: 0,
             record_type: RecordType::APPLICATION_DATA,
         }));
         assert_eq!(read_record(state, &mut output), Ok(5));
@@ -667,9 +778,8 @@ mod tests {
             crate::TlsServer::from_worker_socket(ssl, socket.into(), false, true, true).unwrap();
         let (read, write) = tls.split();
         drop(read);
-        assert!(rustix::fs::fcntl_getfl(write.socket_bio_fd().unwrap()).is_ok());
+        crate::tests::assert_split_socket_usable(&write, &mut peer);
         drop(write);
-        peer.set_nonblocking(true).unwrap();
         assert_eq!(std::io::Read::read(&mut peer, &mut [0]).unwrap(), 0);
     }
 
