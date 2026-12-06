@@ -147,14 +147,21 @@ fn ssl_stack_error() -> Response {
     Response::Fail(TlsServerError::TlsError(get_ssl_error()))
 }
 
-fn ssl_error_response(error: c_int) -> Response {
+fn ssl_error_response(error: c_int, os_error: c_int) -> Response {
     match error {
         ffi::SSL_ERROR_NONE => Response::Fail(TlsServerError::Errno(Errno::INVAL)),
         ffi::SSL_ERROR_SSL => Response::Fail(TlsServerError::TlsError(get_ssl_error())),
         ffi::SSL_ERROR_WANT_READ => Response::WantRead,
         ffi::SSL_ERROR_WANT_WRITE => Response::WantWrite,
         ffi::SSL_ERROR_WANT_X509_LOOKUP => Response::Fail(TlsServerError::Errno(Errno::PROTO)),
-        ffi::SSL_ERROR_SYSCALL => Response::Fail(TlsServerError::TlsError(get_ssl_error())),
+        ffi::SSL_ERROR_SYSCALL => {
+            let stack = get_ssl_error();
+            if stack.errors().is_empty() && os_error != 0 {
+                Response::Fail(TlsServerError::Errno(Errno::from_raw_os_error(os_error)))
+            } else {
+                Response::Fail(TlsServerError::TlsError(stack))
+            }
+        }
         ffi::SSL_ERROR_ZERO_RETURN => Response::Eof,
         ffi::SSL_ERROR_WANT_CONNECT
         | ffi::SSL_ERROR_WANT_ACCEPT
@@ -166,26 +173,12 @@ fn ssl_error_response(error: c_int) -> Response {
     }
 }
 
-fn handle_io_failure(ssl: *mut ffi::SSL, result: c_int) -> Response {
-    if result > 0 {
-        Response::Success(result as usize)
-    } else if result == 0 {
-        Response::Eof
-    } else {
-        ssl_error_response(unsafe { ffi::SSL_get_error(ssl, result) })
-    }
-}
-
-fn ssl_io_response_from_error(result: c_int, ssl_error: c_int) -> Response {
+fn ssl_io_response(result: c_int, ssl_error: c_int, os_error: c_int) -> Response {
     if result > 0 {
         Response::Success(result as usize)
     } else {
-        ssl_error_response(ssl_error)
+        ssl_error_response(ssl_error, os_error)
     }
-}
-
-fn ssl_io_response(ssl: *mut ffi::SSL, result: c_int) -> Response {
-    ssl_io_response_from_error(result, unsafe { ffi::SSL_get_error(ssl, result) })
 }
 
 fn c_int_len(len: usize) -> Result<c_int, TlsServerError> {
@@ -475,14 +468,27 @@ impl_tls_server_methods!(TlsServer);
 impl_tls_server_methods!(TlsServerShared);
 
 impl TlsServerInner {
+    fn call_ssl(&self, call: impl FnOnce(*mut ffi::SSL) -> c_int) -> (c_int, c_int, c_int) {
+        let ssl = self.ssl.as_ptr();
+        // A syscall failure need not set errno (for example, on older OpenSSL EOF paths).
+        errno::set_errno(errno::Errno(0));
+        let result = call(ssl);
+        if result > 0 {
+            (result, ffi::SSL_ERROR_NONE, 0)
+        } else {
+            let os_error = errno::errno().0;
+            let error = unsafe { ffi::SSL_get_error(ssl, result) };
+            (result, error, os_error)
+        }
+    }
+
     fn do_handshake(&self) -> Response {
-        let result = unsafe { ffi::SSL_do_handshake(self.ssl.as_ptr()) };
+        let (result, error, os_error) = self.call_ssl(|ssl| unsafe { ffi::SSL_do_handshake(ssl) });
         if result == 1 {
             self.state.set(TlsHandleState::Started);
             return Response::Success(0);
         }
 
-        let error = unsafe { ffi::SSL_get_error(self.ssl.as_ptr(), result) };
         match self.state.get() {
             TlsHandleState::HandshakeWantWrite => {
                 self.state.set(TlsHandleState::Handshake);
@@ -493,7 +499,7 @@ impl TlsServerInner {
                 match error {
                     ffi::SSL_ERROR_WANT_WRITE => Response::WantWrite,
                     ffi::SSL_ERROR_WANT_READ => Response::WantRead,
-                    _ => ssl_error_response(error),
+                    _ => ssl_error_response(error, os_error),
                 }
             }
             TlsHandleState::Started => Response::Fail(TlsServerError::Errno(Errno::INVAL)),
@@ -505,12 +511,11 @@ impl TlsServerInner {
     }
 
     fn shutdown(&self) -> Response {
-        let ssl = self.ssl.as_ptr();
-        let result = unsafe { ffi::SSL_shutdown(ssl) };
+        let (result, error, os_error) = self.call_ssl(|ssl| unsafe { ffi::SSL_shutdown(ssl) });
         if result == 0 {
             Response::WantWrite
         } else {
-            handle_io_failure(ssl, result)
+            ssl_io_response(result, error, os_error)
         }
     }
 
@@ -523,9 +528,9 @@ impl TlsServerInner {
             Ok(length) => length,
             Err(error) => return Response::Fail(error),
         };
-        let ssl = self.ssl.as_ptr();
-        let result = unsafe { ffi::SSL_read(ssl, buffer.as_mut_ptr().cast(), length) };
-        ssl_io_response(ssl, result)
+        let (result, error, os_error) =
+            self.call_ssl(|ssl| unsafe { ffi::SSL_read(ssl, buffer.as_mut_ptr().cast(), length) });
+        ssl_io_response(result, error, os_error)
     }
 
     fn write(&self, buffer: &[u8]) -> Response {
@@ -537,9 +542,9 @@ impl TlsServerInner {
             Ok(length) => length,
             Err(error) => return Response::Fail(error),
         };
-        let ssl = self.ssl.as_ptr();
-        let result = unsafe { ffi::SSL_write(ssl, buffer.as_ptr().cast(), length) };
-        ssl_io_response(ssl, result)
+        let (result, error, os_error) =
+            self.call_ssl(|ssl| unsafe { ffi::SSL_write(ssl, buffer.as_ptr().cast(), length) });
+        ssl_io_response(result, error, os_error)
     }
 
     fn push_buffer_capacity(&self) -> Option<usize> {
@@ -615,22 +620,50 @@ mod tests {
     #[test]
     fn zero_ssl_io_result_uses_ssl_error_classification() {
         assert!(matches!(
-            ssl_io_response_from_error(0, ffi::SSL_ERROR_WANT_READ),
+            ssl_io_response(0, ffi::SSL_ERROR_WANT_READ, 0),
             Response::WantRead
         ));
         assert!(matches!(
-            ssl_io_response_from_error(0, ffi::SSL_ERROR_WANT_WRITE),
+            ssl_io_response(0, ffi::SSL_ERROR_WANT_WRITE, 0),
             Response::WantWrite
         ));
         assert!(matches!(
-            ssl_io_response_from_error(0, ffi::SSL_ERROR_ZERO_RETURN),
+            ssl_io_response(0, ffi::SSL_ERROR_ZERO_RETURN, 0),
             Response::Eof
         ));
     }
 
     #[test]
     fn positive_ssl_io_result_reports_progress() {
-        assert_success_amount(ssl_io_response_from_error(17, ffi::SSL_ERROR_WANT_READ), 17);
+        assert_success_amount(ssl_io_response(17, ffi::SSL_ERROR_WANT_READ, 0), 17);
+    }
+
+    #[test]
+    fn ssl_read_preserves_socket_errno() {
+        let mut server = test_tls_server(true);
+        // An invalid descriptor gives the socket BIO an unambiguous OS error.
+        unsafe {
+            let bio = ffi::BIO_new_socket(-1, 0);
+            assert!(!bio.is_null());
+            ffi::SSL_set_bio(server.get_ssl().as_ptr(), bio, bio);
+        }
+        assert!(matches!(
+            server.read(&mut [0]),
+            Response::Fail(TlsServerError::Errno(Errno::BADF))
+        ));
+    }
+
+    #[test]
+    fn ssl_syscall_without_errno_does_not_report_a_stale_error() {
+        let server = test_tls_server(true);
+        unsafe { ffi::ERR_clear_error() };
+        errno::set_errno(errno::Errno(Errno::CONNRESET.raw_os_error()));
+        let (result, error, os_error) = server.inner.call_ssl(|_| -1);
+        assert_eq!(error, ffi::SSL_ERROR_SYSCALL);
+        assert!(matches!(
+            ssl_io_response(result, error, os_error),
+            Response::Fail(TlsServerError::TlsError(stack)) if stack.errors().is_empty()
+        ));
     }
 
     #[test]
