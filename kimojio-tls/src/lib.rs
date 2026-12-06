@@ -109,6 +109,14 @@ pub struct TlsServer {
     inner: Box<TlsServerInner>,
 }
 
+/// A split TLS handle. SSL inspection returns owned metadata so it cannot
+/// overlap with I/O on the other handle.
+///
+/// ```compile_fail
+/// fn ssl(handle: &kimojio_tls::TlsServerShared) -> &openssl::ssl::SslRef {
+///     handle.get_ssl()
+/// }
+/// ```
 pub struct TlsServerShared {
     inner: Rc<TlsServerInner>,
 }
@@ -371,6 +379,11 @@ pub fn get_min_proto_version(ctx: &SslContextRef) -> i32 {
 }
 
 impl TlsServer {
+    /// Gets the SSL object before splitting the connection.
+    pub fn get_ssl(&self) -> &SslRef {
+        &self.inner.ssl
+    }
+
     /// Creates a TLS handle from an owned OpenSSL `Ssl`.
     pub fn from_ssl(
         mut ssl: Ssl,
@@ -435,11 +448,6 @@ macro_rules! impl_tls_server_methods {
                 self.inner.do_handshake()
             }
 
-            /// Gets the reference to SSL object.
-            pub fn get_ssl(&self) -> &SslRef {
-                self.inner.get_ssl()
-            }
-
             pub fn shutdown(&mut self) -> Response {
                 self.inner.shutdown()
             }
@@ -474,6 +482,13 @@ macro_rules! impl_tls_server_methods {
 impl_tls_server_methods!(TlsServer);
 impl_tls_server_methods!(TlsServerShared);
 
+impl TlsServerShared {
+    /// Returns a copy of the negotiated ALPN protocol, if any.
+    pub fn selected_alpn_protocol(&self) -> Option<Vec<u8>> {
+        self.inner.ssl.selected_alpn_protocol().map(<[u8]>::to_vec)
+    }
+}
+
 impl TlsServerInner {
     fn do_handshake(&self) -> Response {
         let result = unsafe { ffi::SSL_do_handshake(self.ssl.as_ptr()) };
@@ -498,10 +513,6 @@ impl TlsServerInner {
             }
             TlsHandleState::Started => Response::Fail(TlsServerError::Errno(Errno::INVAL)),
         }
-    }
-
-    fn get_ssl(&self) -> &SslRef {
-        &self.ssl
     }
 
     fn shutdown(&self) -> Response {
