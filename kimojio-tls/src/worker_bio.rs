@@ -3,10 +3,10 @@
 
 //! Bridges OpenSSL's synchronous BIO callbacks to the runtime's async kTLS I/O.
 //!
-//! This BIO wraps OpenSSL's native socket BIO. It requests worker I/O only after
-//! the handshake, and only for directions that enable workers and use kTLS.
-//! The native BIO handles handshake I/O, directions that cannot use workers, and
-//! socket controls, including key installation.
+//! This BIO wraps OpenSSL's native socket BIO. It forwards socket controls,
+//! key installation, and reads that do not use workers. It sends directly with
+//! `MSG_NOSIGNAL` when a worker does not handle the write. Workers need both
+//! an enabled direction and active kTLS after the handshake.
 //! The OpenSSL adapter owns the C objects and limits callback buffers to each call.
 //!
 //! Each direction tracks one request from idle to requested, in flight, and
@@ -68,18 +68,19 @@ type ReadResult = Result<ReceivedRecord, Errno>;
 type WriteRequest = Request<WorkerWrite, Result<usize, Errno>>;
 
 pub(super) enum WorkerDirections {
+    Neither,
     Read,
     Write,
     Both,
 }
 
 impl WorkerDirections {
-    pub(super) fn from_flags(read: bool, write: bool) -> Option<Self> {
+    pub(super) fn from_flags(read: bool, write: bool) -> Self {
         match (read, write) {
-            (true, false) => Some(Self::Read),
-            (false, true) => Some(Self::Write),
-            (true, true) => Some(Self::Both),
-            (false, false) => None,
+            (true, false) => Self::Read,
+            (false, true) => Self::Write,
+            (true, true) => Self::Both,
+            (false, false) => Self::Neither,
         }
     }
 }
@@ -100,6 +101,7 @@ type ReadWorker = RefCell<Receive>;
 type WriteWorker = RefCell<WriteRequest>;
 
 enum Workers {
+    Neither,
     Read(ReadWorker),
     Write(WriteWorker),
     Both(ReadWorker, WriteWorker),
@@ -110,6 +112,7 @@ impl Workers {
         let read = RefCell::new(Receive::Active(Request::Idle));
         let write = RefCell::new(Request::Idle);
         match directions {
+            WorkerDirections::Neither => Self::Neither,
             WorkerDirections::Read => Self::Read(read),
             WorkerDirections::Write => Self::Write(write),
             WorkerDirections::Both => Self::Both(read, write),
@@ -119,14 +122,14 @@ impl Workers {
     fn read(&self) -> Option<&ReadWorker> {
         match self {
             Self::Read(read) | Self::Both(read, _) => Some(read),
-            Self::Write(_) => None,
+            Self::Neither | Self::Write(_) => None,
         }
     }
 
     fn write(&self) -> Option<&WriteWorker> {
         match self {
             Self::Write(write) | Self::Both(_, write) => Some(write),
-            Self::Read(_) => None,
+            Self::Neither | Self::Read(_) => None,
         }
     }
 }
@@ -275,7 +278,7 @@ impl WorkerBio {
 
     fn use_write_worker(&self) -> bool {
         // OpenSSL can install TX keys as soon as it writes a KeyUpdate.
-        // Keep handshake records on the native BIO so that write is not deferred.
+        // Send handshake records directly so that the write is not deferred.
         self.workers.write().is_some()
             && self.request_type.get() != RequestType::Explicit(RecordType::HANDSHAKE)
             && self.lifecycle.get() == Lifecycle::Ready
@@ -349,17 +352,19 @@ impl WorkerBio {
                 else {
                     unreachable!()
                 };
-                if result.is_ok() && matches!(request_type, RequestType::Explicit(_)) {
-                    self.request_type.set(RequestType::ApplicationData);
-                    self.native.clear_tx_control();
+                if result.is_ok() {
+                    self.did_write();
                 }
                 result
             }
         }
     }
 
-    fn did_native_write(&self) {
-        self.request_type.set(RequestType::ApplicationData);
+    fn did_write(&self) {
+        if matches!(self.request_type.get(), RequestType::Explicit(_)) {
+            self.request_type.set(RequestType::ApplicationData);
+            self.native.clear_tx_control();
+        }
     }
 
     fn control(&self, command: c_int, num: c_long) -> Control {

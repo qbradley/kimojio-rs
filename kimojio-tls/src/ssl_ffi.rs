@@ -5,15 +5,21 @@
 
 #![deny(unsafe_op_in_unsafe_fn, clippy::undocumented_unsafe_blocks)]
 
-use super::{
-    Response, TlsServerError, TlsServerInner, Transport, c_int_len, ffi, get_ssl_error,
-    ssl_io_response_from_error,
-};
-use foreign_types_shared::{ForeignType, ForeignTypeRef};
-use openssl::ssl::{Ssl, SslRef};
+use super::{Response, TlsServerInner, Transport, c_int_len, ffi, ssl_io_response_from_error};
+#[cfg(not(target_os = "linux"))]
+use super::{TlsServerError, get_ssl_error};
+#[cfg(not(target_os = "linux"))]
+use foreign_types_shared::ForeignType;
+use foreign_types_shared::ForeignTypeRef;
+#[cfg(not(target_os = "linux"))]
+use openssl::ssl::Ssl;
+use openssl::ssl::SslRef;
+#[cfg(not(target_os = "linux"))]
 use std::os::fd::{AsRawFd, OwnedFd};
 use std::os::raw::c_int;
-use std::ptr::{NonNull, null_mut};
+#[cfg(not(target_os = "linux"))]
+use std::ptr::NonNull;
+use std::ptr::null_mut;
 
 unsafe extern "C" {
     fn SSL_set_options(ssl: *mut ffi::SSL, options: u64) -> u64;
@@ -35,12 +41,14 @@ pub(super) fn configure_socket(ssl: &mut SslRef) {
     };
 }
 
+#[cfg(not(target_os = "linux"))]
 pub(super) struct NativeSocket {
     // The SSL owns the socket BIO and must drop before the descriptor.
     ssl: Ssl,
     fd: OwnedFd,
 }
 
+#[cfg(not(target_os = "linux"))]
 impl NativeSocket {
     pub(super) fn new(ssl: Ssl, fd: OwnedFd) -> Result<Self, TlsServerError> {
         // SAFETY: fd is open; BIO_NOCLOSE (0) leaves ownership with fd.

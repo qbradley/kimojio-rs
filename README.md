@@ -92,8 +92,8 @@ try the corresponding setting and measure throughput, latency, and CPU use.
 
 If Linux or OpenSSL cannot offload a direction, OpenSSL processes those records
 in userspace and the corresponding setting has no effect. `ktls_offload()`
-reports which directions use kernel TLS. OpenSSL sends handshake records,
-including TLS key updates, through its native socket BIO.
+reports which directions use kernel TLS. The socket BIO sends handshake records,
+including TLS key updates, directly instead of dispatching them to workers.
 
 To require kernel offload in the TLS 1.3 tests, run:
 

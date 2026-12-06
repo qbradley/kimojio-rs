@@ -18,11 +18,13 @@ use openssl::{
 };
 use openssl_sys as ffi;
 use rustix_uring::Errno;
+#[cfg(not(target_os = "linux"))]
 use socket_sigpipe::SocketSigpipeGuard;
 
 #[cfg(target_os = "linux")]
 #[doc(hidden)]
 pub mod record_control;
+#[cfg(not(target_os = "linux"))]
 mod socket_sigpipe;
 mod ssl_ffi;
 #[cfg(target_os = "linux")]
@@ -230,6 +232,7 @@ struct SocketBio {
 }
 
 enum SocketMode {
+    #[cfg(not(target_os = "linux"))]
     Native {
         socket: ssl_ffi::NativeSocket,
         aborted: Cell<bool>,
@@ -532,7 +535,7 @@ impl TlsServer {
         })
     }
 
-    /// Creates a nonblocking TLS connection using OpenSSL's native socket BIO.
+    /// Creates a nonblocking TLS connection directly on a socket.
     ///
     /// The handle owns the socket. OpenSSL 3 enables kTLS when the kernel,
     /// OpenSSL build, and negotiated cipher support it; otherwise OpenSSL
@@ -549,7 +552,7 @@ impl TlsServer {
     ///
     /// After the handshake, opted-in, actively offloaded directions expose
     /// owned requests through `take_worker_read` and `take_worker_write`.
-    /// Handshakes and unsupported directions still use the native socket BIO.
+    /// Handshakes and unsupported directions use synchronous nonblocking I/O.
     pub fn from_worker_socket(
         mut ssl: Ssl,
         socket: OwnedFd,
@@ -569,12 +572,11 @@ impl TlsServer {
         ssl_ffi::configure_socket(&mut ssl);
 
         #[cfg(target_os = "linux")]
-        let mode = match worker_bio::WorkerDirections::from_flags(read_worker, write_worker) {
-            Some(directions) => {
-                SocketMode::Worker(worker_bio::WorkerSsl::new(ssl, socket, directions)?)
-            }
-            None => native_socket_mode(ssl, socket)?,
-        };
+        let mode = SocketMode::Worker(worker_bio::WorkerSsl::new(
+            ssl,
+            socket,
+            worker_bio::WorkerDirections::from_flags(read_worker, write_worker),
+        )?);
         #[cfg(not(target_os = "linux"))]
         let mode = {
             let _ = (read_worker, write_worker);
@@ -603,6 +605,7 @@ impl TlsServer {
     }
 }
 
+#[cfg(not(target_os = "linux"))]
 fn native_socket_mode(ssl: Ssl, fd: OwnedFd) -> Result<SocketMode, TlsServerError> {
     Ok(SocketMode::Native {
         socket: ssl_ffi::NativeSocket::new(ssl, fd)?,
@@ -622,7 +625,7 @@ macro_rules! impl_tls_server_methods {
                 self.inner.do_handshake()
             }
 
-            /// Returns the owned socket used by a native socket BIO, if any.
+            /// Returns the socket owned by this TLS transport, if any.
             pub fn socket_bio_fd(&self) -> Option<&OwnedFd> {
                 self.inner.socket_bio_fd()
             }
@@ -790,6 +793,7 @@ impl TlsServerInner {
             return;
         };
         match &socket.mode {
+            #[cfg(not(target_os = "linux"))]
             SocketMode::Native { socket, aborted } => {
                 aborted.set(true);
                 let _ = rustix::net::shutdown(socket.fd(), rustix::net::Shutdown::Both);
@@ -817,6 +821,7 @@ impl TlsServerInner {
         }
     }
 
+    #[cfg(not(target_os = "linux"))]
     fn sigpipe_guard(&self) -> Result<Option<SocketSigpipeGuard>, TlsServerError> {
         self.socket_bio_fd()
             .map(|_| SocketSigpipeGuard::new())
@@ -826,6 +831,7 @@ impl TlsServerInner {
     fn socket_bio_fd(&self) -> Option<&OwnedFd> {
         match &self.transport {
             Transport::Socket(socket) => match &socket.mode {
+                #[cfg(not(target_os = "linux"))]
                 SocketMode::Native { socket, .. } => Some(socket.fd()),
                 #[cfg(target_os = "linux")]
                 SocketMode::Worker(worker) => Some(worker.fd()),
@@ -839,6 +845,7 @@ impl TlsServerInner {
             return (false, false);
         };
         match &socket.mode {
+            #[cfg(not(target_os = "linux"))]
             SocketMode::Native { socket, .. } => socket.offload(),
             #[cfg(target_os = "linux")]
             SocketMode::Worker(worker) => worker.offload(),
@@ -850,6 +857,7 @@ impl TlsServerInner {
             return None;
         };
         let aborted = match &socket.mode {
+            #[cfg(not(target_os = "linux"))]
             SocketMode::Native { aborted, .. } => aborted.get(),
             #[cfg(target_os = "linux")]
             SocketMode::Worker(worker) => {
@@ -872,6 +880,7 @@ impl TlsServerInner {
         if let Some(error) = self.socket_error() {
             return error;
         }
+        #[cfg(not(target_os = "linux"))]
         let _sigpipe = match self.sigpipe_guard() {
             Ok(guard) => guard,
             Err(error) => return Response::Fail(error),
@@ -904,6 +913,7 @@ impl TlsServerInner {
         match &self.transport {
             Transport::Buffered { ssl, .. } => ssl,
             Transport::Socket(socket) => match &socket.mode {
+                #[cfg(not(target_os = "linux"))]
                 SocketMode::Native { socket, .. } => socket.ssl(),
                 #[cfg(target_os = "linux")]
                 SocketMode::Worker(worker) => worker.ssl(),
@@ -915,6 +925,7 @@ impl TlsServerInner {
         if let Some(error) = self.socket_error() {
             return error;
         }
+        #[cfg(not(target_os = "linux"))]
         let _sigpipe = match self.sigpipe_guard() {
             Ok(guard) => guard,
             Err(error) => return Response::Fail(error),
@@ -939,6 +950,7 @@ impl TlsServerInner {
         if let Some(error) = self.socket_error() {
             return error;
         }
+        #[cfg(not(target_os = "linux"))]
         let _sigpipe = match self.sigpipe_guard() {
             Ok(guard) => guard,
             Err(error) => return Response::Fail(error),
@@ -957,6 +969,7 @@ impl TlsServerInner {
             return Response::Success(0);
         }
 
+        #[cfg(not(target_os = "linux"))]
         let _sigpipe = match self.sigpipe_guard() {
             Ok(guard) => guard,
             Err(error) => return Response::Fail(error),
@@ -996,6 +1009,7 @@ impl TlsServerInner {
             self.abort_socket_write();
             return Response::Fail(TlsServerError::Errno(Errno::INVAL));
         }
+        #[cfg(not(target_os = "linux"))]
         let _sigpipe = match self.sigpipe_guard() {
             Ok(guard) => guard,
             Err(error) => {
@@ -1238,9 +1252,16 @@ mod tests {
             // SAFETY: SIG_DFL is a valid disposition for SIGPIPE. Only the
             // dedicated test subprocess changes its process-wide disposition.
             unsafe { libc::signal(libc::SIGPIPE, libc::SIG_DFL) };
-            let (mut server, peer) = test_socket_server(false);
-            drop(peer);
-            assert!(matches!(server.client_side_handshake(), Response::Fail(_)));
+            let context = SslContext::builder(SslMethod::tls()).unwrap().build();
+            for worker in [false, true] {
+                let (socket, peer) = std::os::unix::net::UnixStream::pair().unwrap();
+                let ssl = Ssl::new(&context).unwrap();
+                let mut server =
+                    TlsServer::from_worker_socket(ssl, socket.into(), false, worker, worker)
+                        .unwrap();
+                drop(peer);
+                assert!(matches!(server.client_side_handshake(), Response::Fail(_)));
+            }
             return;
         }
         let mut child = std::process::Command::new(std::env::current_exe().unwrap());

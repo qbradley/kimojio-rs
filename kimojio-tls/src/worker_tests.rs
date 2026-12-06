@@ -188,7 +188,7 @@ fn worker_bio_callbacks_survive_moving_the_unique_owner() {
 }
 
 #[test]
-fn worker_key_update_matches_native_socket_bio() {
+fn worker_key_update_matches_direct_socket_io() {
     let server_context = server_context(SslVersion::TLS1_3);
     let mut baseline = None;
     for workers in [false, true] {
