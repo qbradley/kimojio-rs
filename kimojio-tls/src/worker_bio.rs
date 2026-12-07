@@ -36,11 +36,13 @@ const SET_TX_CTRL: c_int = 74;
 const CLEAR_TX_CTRL: c_int = 75;
 const HEADER_LEN: usize = 5;
 const TAG_LEN: usize = 16;
+const MAX_SYNTHETIC_RECORD: usize = u16::MAX as usize;
+// Leave space for BIO framing and OpenSSL's 8-byte payload alignment.
+pub(super) const OPENSSL_READ_BUFFER_LEN: usize = 64 * 1024 + HEADER_LEN + TAG_LEN + 7;
 
-struct ReadChunk {
-    header: Option<[u8; HEADER_LEN]>,
-    bytes: Vec<u8>,
-    len: usize,
+struct ReadBatch {
+    record: ReceivedRecord,
+    consumed: usize,
 }
 
 enum Control {
@@ -82,7 +84,7 @@ impl From<&WorkerWrite> for WriteIdentity {
 }
 
 enum Receive {
-    Active(Request<ReadSpec, ReceivedRecord>),
+    Active(Request<ReadSpec, ReadBatch>),
     Eof,
 }
 
@@ -108,6 +110,7 @@ impl<T> Worker<T> {
 
 pub(super) struct WorkerBio {
     native: NativeBio,
+    max_read: usize,
     aborted: Cell<bool>,
     direct_write_in_flight: Cell<bool>,
     read: Worker<Receive>,
@@ -116,9 +119,10 @@ pub(super) struct WorkerBio {
 }
 
 impl WorkerBio {
-    fn new(native: NativeBio) -> Self {
+    fn new(native: NativeBio, max_read: usize) -> Self {
         Self {
             native,
+            max_read,
             aborted: Cell::new(false),
             direct_write_in_flight: Cell::new(false),
             read: Worker::new(Receive::Active(Request::Idle)),
@@ -188,7 +192,13 @@ impl WorkerBio {
                 ReceivedRecord::Eof => true,
             };
             if valid {
-                *state = Receive::Active(Request::Complete(spec, result));
+                *state = Receive::Active(Request::Complete(
+                    spec,
+                    ReadBatch {
+                        record: result,
+                        consumed: 0,
+                    },
+                ));
                 return;
             }
         }
@@ -261,19 +271,23 @@ impl WorkerBio {
         &self,
         len: usize,
         receive_offloaded: impl FnOnce() -> bool,
-    ) -> Result<Option<ReadChunk>, Errno> {
+        write: impl FnOnce(Option<[u8; HEADER_LEN]>, &[u8]),
+    ) -> Result<usize, Errno> {
         let mut state = self.read.state.borrow_mut();
         let Receive::Active(read) = &mut *state else {
-            return Ok(None);
+            return Ok(0);
         };
         match read {
             Request::Idle => {
                 let offloaded = receive_offloaded();
                 let max_len = if offloaded {
                     // Match the native BIO's space for the TLS header and tag.
-                    len.checked_sub(HEADER_LEN + TAG_LEN)
-                        .ok_or(Errno::INVAL)?
-                        .min(u16::MAX as usize)
+                    let room = len.checked_sub(HEADER_LEN + TAG_LEN).ok_or(Errno::INVAL)?;
+                    if room >= MAX_SYNTHETIC_RECORD {
+                        self.max_read
+                    } else {
+                        room.min(self.max_read)
+                    }
                 } else {
                     len
                 };
@@ -281,35 +295,59 @@ impl WorkerBio {
                 Err(Errno::AGAIN)
             }
             Request::Requested(_) | Request::InFlight(_) => Err(Errno::AGAIN),
-            Request::Complete(_, _) => {
-                let Request::Complete(_, result) = std::mem::replace(read, Request::Idle) else {
-                    unreachable!()
-                };
-                let chunk = match result {
+            Request::Complete(_, batch) => {
+                let (written, total) = match &batch.record {
                     ReceivedRecord::Eof => {
                         *state = Receive::Eof;
-                        return Ok(None);
+                        return Ok(0);
                     }
-                    ReceivedRecord::Wire { bytes, len } => ReadChunk {
-                        header: None,
-                        bytes,
-                        len,
-                    },
+                    ReceivedRecord::Wire { bytes, len: total } if *total <= len => {
+                        write(None, &bytes[..*total]);
+                        batch.consumed = *total;
+                        (*total, *total)
+                    }
                     ReceivedRecord::Record {
                         bytes,
-                        len,
+                        len: total,
                         record_type,
-                    } => ReadChunk {
-                        header: Some([record_type.as_byte(), 3, 3, (len >> 8) as u8, len as u8]),
-                        bytes,
-                        len,
-                    },
+                    } if len >= HEADER_LEN => {
+                        // OpenSSL 3.0 treats bytes left in its read buffer as
+                        // ciphertext. Keep the rest of the batch in the BIO.
+                        let remaining = *total - batch.consumed;
+                        let count = remaining.min(MAX_SYNTHETIC_RECORD).min(len - HEADER_LEN);
+                        if count < remaining
+                            && (count == 0 || *record_type != RecordType::APPLICATION_DATA)
+                        {
+                            self.abort();
+                            return Err(Errno::INVAL);
+                        }
+                        let [hi, lo] = (count as u16).to_be_bytes();
+                        let end = batch.consumed + count;
+                        write(
+                            Some([record_type.as_byte(), 3, 3, hi, lo]),
+                            &bytes[batch.consumed..end],
+                        );
+                        batch.consumed = end;
+                        (HEADER_LEN + count, *total)
+                    }
+                    _ => {
+                        self.abort();
+                        return Err(Errno::INVAL);
+                    }
                 };
-                if chunk.len + chunk.header.as_ref().map_or(0, |header| header.len()) > len {
-                    self.abort();
-                    return Err(Errno::INVAL);
+                if batch.consumed == total {
+                    let Request::Complete(_, batch) = std::mem::replace(read, Request::Idle) else {
+                        unreachable!()
+                    };
+                    match batch.record {
+                        ReceivedRecord::Wire { bytes, .. }
+                        | ReceivedRecord::Record { bytes, .. } => {
+                            self.recycle_read(bytes);
+                        }
+                        ReceivedRecord::Eof => unreachable!(),
+                    }
                 }
-                Ok(Some(chunk))
+                Ok(written)
             }
         }
     }
@@ -416,15 +454,15 @@ mod tests {
     use std::os::unix::net::UnixStream;
 
     fn read_record(state: &WorkerBio, output: &mut [u8]) -> Result<usize, Errno> {
-        let Some(record) = state.read_record(output.len(), || true)? else {
-            return Ok(0);
-        };
-        let (header, bytes) = output.split_at_mut(HEADER_LEN);
-        header.copy_from_slice(&record.header.unwrap());
-        bytes[..record.len].copy_from_slice(&record.bytes[..record.len]);
-        let len = record.len;
-        state.recycle_read(record.bytes);
-        Ok(HEADER_LEN + len)
+        state.read_record(
+            output.len(),
+            || true,
+            |header, bytes| {
+                let (prefix, payload) = output.split_at_mut(HEADER_LEN);
+                prefix.copy_from_slice(&header.unwrap());
+                payload[..bytes.len()].copy_from_slice(bytes);
+            },
+        )
     }
 
     struct Fixture {
@@ -437,7 +475,7 @@ mod tests {
             let (socket, peer) = UnixStream::pair().unwrap();
             let context = SslContext::builder(SslMethod::tls()).unwrap().build();
             let ssl = Ssl::new(&context).unwrap();
-            let ssl = WorkerSsl::new(ssl, socket.into()).unwrap();
+            let ssl = WorkerSsl::new(ssl, socket.into(), 256 * 1024).unwrap();
             Self { ssl, _peer: peer }
         }
 
@@ -504,6 +542,34 @@ mod tests {
         assert_eq!(write.bytes, b"reply");
         state.finish_write(write, 5);
         assert_eq!(state.write_record(b"reply"), Ok(5));
+    }
+
+    #[test]
+    fn bulk_receive_drains_in_order_before_requesting_more_io() {
+        let fixture = Fixture::new();
+        let state = fixture.state();
+        let mut output = vec![0; OPENSSL_READ_BUFFER_LEN];
+        let payload: Vec<u8> = (0..256 * 1024).map(|i| (i % 251) as u8).collect();
+        assert_eq!(read_record(state, &mut output), Err(Errno::AGAIN));
+        assert_eq!(state.take_read().unwrap().max_len, payload.len());
+        state.finish_read(ReceivedRecord::Record {
+            bytes: payload.clone(),
+            len: payload.len(),
+            record_type: RecordType::APPLICATION_DATA,
+        });
+        for expected in payload.chunks(MAX_SYNTHETIC_RECORD) {
+            assert_eq!(state.take_read(), None);
+            assert_eq!(
+                read_record(state, &mut output),
+                Ok(HEADER_LEN + expected.len())
+            );
+            let [hi, lo] = (expected.len() as u16).to_be_bytes();
+            assert_eq!(&output[..HEADER_LEN], &[23, 3, 3, hi, lo]);
+            assert_eq!(&output[HEADER_LEN..HEADER_LEN + expected.len()], expected);
+        }
+        assert_eq!(read_record(state, &mut output), Err(Errno::AGAIN));
+        assert!(state.take_read().is_some());
+        assert_eq!(state.take_read_buffer(), payload);
     }
 
     #[test]

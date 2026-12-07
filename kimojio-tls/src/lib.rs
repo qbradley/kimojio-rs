@@ -26,6 +26,26 @@ mod worker_bio;
 #[cfg(test)]
 mod worker_tests;
 
+/// Maximum plaintext bytes requested in one kernel TLS receive.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum KTlsReadBufferSize {
+    #[default]
+    KiB64,
+    KiB128,
+    KiB256,
+}
+
+impl KTlsReadBufferSize {
+    fn bytes(self) -> usize {
+        match self {
+            Self::KiB64 => 64 * 1024,
+            Self::KiB128 => 128 * 1024,
+            Self::KiB256 => 256 * 1024,
+        }
+    }
+}
+
 /// A TLS record type from OpenSSL or the kernel.
 ///
 /// Unrecognized values are preserved so that OpenSSL can handle them.
@@ -559,9 +579,24 @@ impl TlsServer {
     /// change its status flags through another descriptor. On I/O failure, drop
     /// the request's claim to abort the BIO and return the error to the caller.
     pub fn from_completion_socket(
+        ssl: Ssl,
+        socket: OwnedFd,
+        is_server: bool,
+    ) -> Result<TlsServer, TlsServerError> {
+        Self::from_completion_socket_with_read_buffer_size(
+            ssl,
+            socket,
+            is_server,
+            KTlsReadBufferSize::default(),
+        )
+    }
+
+    /// Like [`Self::from_completion_socket`], with a custom offloaded receive size.
+    pub fn from_completion_socket_with_read_buffer_size(
         mut ssl: Ssl,
         socket: OwnedFd,
         is_server: bool,
+        read_buffer_size: KTlsReadBufferSize,
     ) -> Result<TlsServer, TlsServerError> {
         let flags = rustix::fs::fcntl_getfl(&socket).map_err(TlsServerError::Errno)?;
         let new_flags = flags - rustix::fs::OFlags::NONBLOCK;
@@ -574,9 +609,9 @@ impl TlsServer {
         } else {
             ssl.set_connect_state();
         }
-        ssl_ffi::configure_socket(&mut ssl);
+        ssl_ffi::configure_socket(&mut ssl, worker_bio::OPENSSL_READ_BUFFER_LEN);
 
-        let bio = worker_bio::WorkerSsl::new(ssl, socket)?;
+        let bio = worker_bio::WorkerSsl::new(ssl, socket, read_buffer_size.bytes())?;
         Ok(TlsServer {
             inner: Box::new(TlsServerInner {
                 transport: Transport::Socket(SocketBio {

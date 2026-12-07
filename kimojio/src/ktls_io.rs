@@ -43,6 +43,9 @@ thread_local! {
         std::cell::RefCell::new(None)
     };
     pub(crate) static MESSAGE_ALLOCATIONS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    pub(crate) static RECVMSG_LENGTHS: std::cell::RefCell<Option<Vec<usize>>> = const {
+        std::cell::RefCell::new(None)
+    };
 }
 
 #[cfg(test)]
@@ -127,6 +130,12 @@ impl Message {
                 let bytes = read.buffer.as_mut_ptr();
                 let len = read.max_len;
                 if read.offloaded {
+                    #[cfg(test)]
+                    RECVMSG_LENGTHS.with_borrow_mut(|lengths| {
+                        if let Some(lengths) = lengths {
+                            lengths.push(len);
+                        }
+                    });
                     self.control = RecordControl::default();
                     let header = self.prepare_header(bytes, len, size_of::<RecordControl>());
                     opcode::RecvMsg::new(fd, header).build()

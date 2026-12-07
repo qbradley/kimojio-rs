@@ -383,7 +383,7 @@ mod tests {
     use openssl::ssl::{Ssl, SslContext, SslMethod, SslStream, SslVerifyMode, SslVersion};
 
     use super::*;
-    use crate::ktlscontext::KTlsContext;
+    use crate::ktlscontext::{KTlsContext, KTlsReadBufferSize};
     use crate::operations::accept;
     use crate::socket_helpers::{create_client_socket, update_accept_socket};
     use crate::tlscontext::test::test_utils::new_self_signed_certificate;
@@ -438,6 +438,14 @@ mod tests {
         mode: CipherMode,
         dispatch: Option<(bool, bool)>,
     ) -> (KTlsStream, KTlsStream) {
+        pair_with_options(mode, dispatch, None).await
+    }
+
+    async fn pair_with_options(
+        mode: CipherMode,
+        dispatch: Option<(bool, bool)>,
+        read_buffer_sizes: Option<(KTlsReadBufferSize, KTlsReadBufferSize)>,
+    ) -> (KTlsStream, KTlsStream) {
         let (cert, key) = new_self_signed_certificate(vec!["localhost".to_owned()]).unwrap();
         let mut client = SslContext::builder(SslMethod::tls_client()).unwrap();
         client.cert_store_mut().add_cert(cert.clone()).unwrap();
@@ -466,8 +474,12 @@ mod tests {
                 None => context,
             }
         };
-        let client = context(client.build());
-        let server = context(server.build());
+        let mut client = context(client.build());
+        let mut server = context(server.build());
+        if let Some((client_size, server_size)) = read_buffer_sizes {
+            client = client.with_read_buffer_size(client_size);
+            server = server.with_read_buffer_size(server_size);
+        }
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let addr = listener.local_addr().unwrap();
         let listener: OwnedFd = listener.into();
@@ -535,6 +547,40 @@ mod tests {
             }
         }
         (client, server)
+    }
+
+    #[crate::test]
+    async fn ktls_receive_buffer_sizes() {
+        async fn transfer(sender: &mut KTlsStream, receiver: &mut KTlsStream, kib: usize) {
+            let payload: Vec<u8> = (0..256 * 1024).map(|i| (i % 251) as u8).collect();
+            let mut output = vec![0; payload.len()];
+            let offloaded = receiver.ktls_offload().rx;
+            ktls_io::RECVMSG_LENGTHS.replace(Some(Vec::new()));
+            futures::try_join!(
+                sender.write(&payload, deadline()),
+                receiver.read(&mut output, deadline()),
+            )
+            .unwrap();
+            let lengths = ktls_io::RECVMSG_LENGTHS.take().unwrap();
+            assert_eq!(output, payload);
+            if offloaded {
+                assert!(!lengths.is_empty());
+                assert!(lengths.iter().all(|len| *len == kib * 1024), "{lengths:?}");
+            } else {
+                assert!(lengths.is_empty());
+            }
+        }
+
+        let (mut client, mut server) = pair(CipherMode::AesGcm).await;
+        transfer(&mut client, &mut server, 64).await;
+        let (mut client, mut server) = pair_with_options(
+            CipherMode::AesGcm,
+            None,
+            Some((KTlsReadBufferSize::KiB128, KTlsReadBufferSize::KiB256)),
+        )
+        .await;
+        transfer(&mut server, &mut client, 128).await;
+        transfer(&mut client, &mut server, 256).await;
     }
 
     fn take_io_submissions() -> Vec<String> {
@@ -677,10 +723,12 @@ mod tests {
             peer.accept().unwrap();
             let mut first = vec![0; 1024 * 1024];
             peer.read_exact(&mut first[..1])?;
+            peer.write_all(&vec![0x31; 256 * 1024])?;
             // SAFETY: the SSL is live and confined to this thread.
             // 1 requests a KeyUpdate in both directions.
             assert_eq!(unsafe { SSL_key_update(peer.ssl().as_ptr().cast(), 1) }, 1);
             peer.write_all(b"new key").unwrap();
+            peer.write_all(&vec![0x72; 256 * 1024])?;
             peer.read_exact(&mut first[1..])?;
             let mut reply = [0];
             peer.read_exact(&mut reply)?;
@@ -693,6 +741,7 @@ mod tests {
         client.cert_store_mut().add_cert(cert).unwrap();
         client.set_verify(SslVerifyMode::PEER);
         let client = KTlsContext::from_openssl(client.build())
+            .with_read_buffer_size(KTlsReadBufferSize::KiB256)
             .client(socket.into(), deadline())
             .await
             .unwrap();
@@ -712,10 +761,16 @@ mod tests {
         let first = vec![b'x'; 1024 * 1024];
         let bulk: Vec<u8> = (0..64 * 1024).map(|i| (i % 251) as u8).collect();
         let result = async {
-            futures::try_join!(
-                writer.write(&first, deadline()),
-                reader.read(&mut data, deadline()),
-            )?;
+            futures::try_join!(writer.write(&first, deadline()), async {
+                let mut before = vec![0; 256 * 1024];
+                let mut after = vec![0; 256 * 1024];
+                reader.read(&mut before, deadline()).await?;
+                reader.read(&mut data, deadline()).await?;
+                reader.read(&mut after, deadline()).await?;
+                assert!(before.iter().all(|byte| *byte == 0x31));
+                assert!(after.iter().all(|byte| *byte == 0x72));
+                Ok(())
+            },)?;
             assert_eq!(&data, b"new key");
             writer.write(b"!", deadline()).await
         }

@@ -4,6 +4,7 @@
 
 use std::time::Instant;
 
+pub use kimojio_tls::KTlsReadBufferSize;
 use kimojio_tls::TlsServer;
 use openssl::ssl::{Ssl, SslContext};
 use rustix::net::{AddressFamily, ipproto, sockopt};
@@ -25,6 +26,7 @@ pub struct KTlsContext {
     ssl: SslContext,
     async_read: bool,
     async_write: bool,
+    read_buffer_size: KTlsReadBufferSize,
 }
 
 impl KTlsContext {
@@ -34,6 +36,7 @@ impl KTlsContext {
             ssl,
             async_read: true,
             async_write: true,
+            read_buffer_size: KTlsReadBufferSize::default(),
         }
     }
 
@@ -42,6 +45,16 @@ impl KTlsContext {
     /// The default is `true`. Setting `false` leaves scheduling to io_uring.
     pub fn with_async_read(mut self, enabled: bool) -> Self {
         self.async_read = enabled;
+        self
+    }
+
+    /// Sets the maximum bytes requested per offloaded receive. The default is
+    /// 64 KiB. Larger buffers can reduce worker dispatches on bulk reads.
+    ///
+    /// Reads do not wait for the buffer to fill. Worker dispatch is controlled
+    /// separately by [`Self::with_async_read`].
+    pub fn with_read_buffer_size(mut self, size: KTlsReadBufferSize) -> Self {
+        self.read_buffer_size = size;
         self
     }
 
@@ -89,7 +102,13 @@ impl KTlsContext {
             return Err(Errno::NOTSUP);
         }
         let ssl = Ssl::new(&self.ssl).map_err(as_openssl_error)?;
-        let tls = TlsServer::from_completion_socket(ssl, socket, server).map_err(as_io_error)?;
+        let tls = TlsServer::from_completion_socket_with_read_buffer_size(
+            ssl,
+            socket,
+            server,
+            self.read_buffer_size,
+        )
+        .map_err(as_io_error)?;
         KTlsStream::handshake(tls, server, deadline, self.async_read, self.async_write).await
     }
 }

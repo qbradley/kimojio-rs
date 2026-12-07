@@ -13,15 +13,19 @@ use std::ptr::null_mut;
 
 unsafe extern "C" {
     fn SSL_set_options(ssl: *mut ffi::SSL, options: u64) -> u64;
+    fn SSL_set_default_read_buffer_len(ssl: *mut ffi::SSL, len: usize);
     fn SSL_get_key_update_type(ssl: *const ffi::SSL) -> c_int;
 }
 
 const SSL_KEY_UPDATE_NONE: c_int = -1;
 
-pub(super) fn configure_socket(ssl: &mut SslRef) {
+pub(super) fn configure_socket(ssl: &mut SslRef, read_buffer_len: usize) {
     const SSL_OP_ENABLE_KTLS: u64 = 1 << 3;
     // SAFETY: ssl is live and exclusively borrowed. OpenSSL 3 defines this bit.
-    unsafe { SSL_set_options(ssl.as_ptr(), SSL_OP_ENABLE_KTLS) };
+    unsafe {
+        SSL_set_options(ssl.as_ptr(), SSL_OP_ENABLE_KTLS);
+        SSL_set_default_read_buffer_len(ssl.as_ptr(), read_buffer_len);
+    }
     // Handle control records before yielding for more socket input.
     // SAFETY: ssl is live and SSL_CTRL_MODE takes a bit mask and no pointer.
     unsafe {

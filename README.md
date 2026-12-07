@@ -80,6 +80,11 @@ When transmit offload is active and no TLS control work is pending,
 Linux splits the data into TLS records. OpenSSL still handles control
 records and writes that cannot use this path.
 
+With receive offload, the BIO requests up to 64 KiB of plaintext per receive by
+default. `KTlsContext::with_read_buffer_size` also accepts `KTlsReadBufferSize::KiB128`
+or `KTlsReadBufferSize::KiB256`. Larger receives can reduce the number of worker
+dispatches for bulk reads. A receive does not wait for the buffer to fill.
+
 `KTlsContext` clears `O_NONBLOCK` so io_uring can wait in the kernel.
 Deadlines use linked io_uring timeouts. Dropping a pending I/O future aborts
 both halves of the connection.

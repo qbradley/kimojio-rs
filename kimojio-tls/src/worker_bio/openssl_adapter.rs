@@ -6,7 +6,7 @@
 #![deny(unsafe_op_in_unsafe_fn, clippy::undocumented_unsafe_blocks)]
 
 use super::super::{TlsServerError, ffi, get_ssl_error};
-use super::{Control, ReadChunk, WorkerBio};
+use super::{Control, WorkerBio};
 use foreign_types_shared::ForeignType;
 use openssl::ssl::{Ssl, SslRef};
 use rustix::net::{Shutdown, shutdown};
@@ -60,11 +60,17 @@ impl Drop for State {
 }
 
 impl WorkerSsl {
-    pub(in super::super) fn new(ssl: Ssl, fd: OwnedFd) -> Result<Self, TlsServerError> {
+    pub(in super::super) fn new(
+        ssl: Ssl,
+        fd: OwnedFd,
+        max_read: usize,
+    ) -> Result<Self, TlsServerError> {
         let native = NativeBio::new(fd)?;
         let method = Method::new()?;
         let wrapper = method.create_bio()?;
-        let state = State(NonNull::from(Box::leak(Box::new(WorkerBio::new(native)))));
+        let state = State(NonNull::from(Box::leak(Box::new(WorkerBio::new(
+            native, max_read,
+        )))));
         // SAFETY: wrapper is live and has no data. State owns this allocation
         // until after SSL and its wrapper are freed.
         unsafe { ffi::BIO_set_data(wrapper.0.as_ptr(), state.0.as_ptr().cast()) };
@@ -297,22 +303,19 @@ unsafe extern "C" fn read(bio: *mut ffi::BIO, output: *mut c_char, len: c_int) -
     // callback. MaybeUninit permits unwritten bytes, and the slice never escapes.
     let output =
         unsafe { std::slice::from_raw_parts_mut(output.cast::<MaybeUninit<u8>>(), len as usize) };
-    let result = state
-        .read_record(output.len(), || state.native.receive_offloaded())
-        .map(|record| {
-            let Some(ReadChunk { header, bytes, len }) = record else {
-                return 0;
-            };
+    let result = state.read_record(
+        output.len(),
+        || state.native.receive_offloaded(),
+        |header, bytes| {
             let offset = if let Some(header) = header {
                 output[..header.len()].write_copy_of_slice(&header);
                 header.len()
             } else {
                 0
             };
-            output[offset..offset + len].write_copy_of_slice(&bytes[..len]);
-            state.recycle_read(bytes);
-            offset + len
-        });
+            output[offset..offset + bytes.len()].write_copy_of_slice(bytes);
+        },
+    );
     bio.0.result(result, RETRY_READ)
 }
 
