@@ -7,8 +7,8 @@
 //! offload mode. The socket is blocking, and SQEs leave `MSG_DONTWAIT` unset.
 //! io_uring can therefore handle readiness internally. The runtime waits
 //! only for the I/O completion, uses a linked timeout for the deadline, and
-//! returns any final I/O error, including `EAGAIN`. `IOSQE_ASYNC` only changes
-//! where io_uring starts the operation.
+//! returns any final I/O error, including `EAGAIN`. `IOSQE_ASYNC` starts each
+//! operation on an io_uring worker.
 //!
 //! Wire bytes use `RECV` and `SEND`. Offloaded reads use `RECVMSG` to collect
 //! `TLS_GET_RECORD_TYPE`. Offloaded writes use `SEND` for application data and
@@ -94,11 +94,7 @@ impl Message {
         })
     }
 
-    async fn run(
-        self: Box<Self>,
-        deadline: Option<Instant>,
-        force_async: bool,
-    ) -> Result<(Box<Self>, usize), Errno> {
+    async fn run(self: Box<Self>, deadline: Option<Instant>) -> Result<(Box<Self>, usize), Errno> {
         let timeout = timeout_from_deadline(deadline)?;
         let operation = self.operation.as_ref().unwrap();
         let io_type = match operation.payload {
@@ -112,12 +108,7 @@ impl Message {
         // Dropping Message cannot re-enter the runtime.
         let (result, message) = unsafe {
             OwnedRequestFuture::new(self, fd, timeout, io_type, |message| {
-                let entry = message.prepare();
-                if force_async {
-                    entry.flags(squeue::Flags::ASYNC)
-                } else {
-                    entry
-                }
+                message.prepare().flags(squeue::Flags::ASYNC)
             })
         }
         .await?;
@@ -127,47 +118,47 @@ impl Message {
     fn prepare(&mut self) -> squeue::Entry {
         let operation = self.operation.as_mut().unwrap();
         let fd = Fd(operation.fd.as_raw_fd());
-        let (bytes, len, request_type) = match &mut operation.payload {
-            Payload::Receive(read) if !read.offloaded => {
-                return opcode::Recv::new(fd, read.buffer.as_mut_ptr(), read.max_len as u32)
-                    .build();
+        match &mut operation.payload {
+            Payload::Receive(read) => {
+                let bytes = read.buffer.as_mut_ptr();
+                let len = read.max_len;
+                if read.offloaded {
+                    self.control = RecordControl::default();
+                    let header = self.prepare_header(bytes, len, size_of::<RecordControl>());
+                    opcode::RecvMsg::new(fd, header).build()
+                } else {
+                    opcode::Recv::new(fd, bytes, len as u32).build()
+                }
             }
-            Payload::Receive(read) => (read.buffer.as_mut_ptr(), read.max_len, None),
-            Payload::Send(write) => (
-                write.bytes().as_ptr().cast_mut(),
-                write.bytes().len(),
-                Some(write.request_type()),
-            ),
-        };
-        if request_type == Some(RequestType::ApplicationData) {
-            return opcode::Send::new(fd, bytes, len as u32)
-                .flags(SendFlags::NOSIGNAL)
-                .build();
+            Payload::Send(write) => {
+                let bytes = write.bytes().as_ptr().cast_mut();
+                let len = write.bytes().len();
+                match write.request_type() {
+                    RequestType::ApplicationData => opcode::Send::new(fd, bytes, len as u32)
+                        .flags(SendFlags::NOSIGNAL)
+                        .build(),
+                    RequestType::Explicit(record_type) => {
+                        self.control = RecordControl::send(record_type);
+                        let header = self.prepare_header(bytes, len, RecordControl::SEND_LEN);
+                        opcode::SendMsg::new(fd, header)
+                            .flags(SendFlags::NOSIGNAL)
+                            .build()
+                    }
+                }
+            }
         }
+    }
 
+    fn prepare_header(&mut self, bytes: *mut u8, len: usize, control_len: usize) -> *mut MsgHdr {
         self.iov.iov_base = bytes.cast();
         self.iov.iov_len = len;
         // libc::iovec has the Linux iovec layout: a pointer followed by a size_t.
         self.header.msg_iov = (&raw mut self.iov).cast();
         self.header.msg_iovlen = 1;
         self.header.msg_flags = RecvFlags::empty();
-        if let Some(RequestType::Explicit(record_type)) = request_type {
-            self.control = RecordControl::send(record_type);
-            self.header.msg_controllen = RecordControl::SEND_LEN;
-        } else {
-            self.control = RecordControl::default();
-            self.header.msg_controllen = size_of::<RecordControl>();
-        }
+        self.header.msg_controllen = control_len;
         self.header.msg_control = (&raw mut self.control).cast();
-        // Finish initializing the header before handing out a pointer to it.
-        let header = &raw mut self.header;
-        match request_type {
-            None => opcode::RecvMsg::new(fd, header).build(),
-            Some(RequestType::Explicit(_)) => opcode::SendMsg::new(fd, header)
-                .flags(SendFlags::NOSIGNAL)
-                .build(),
-            Some(RequestType::ApplicationData) => unreachable!(),
-        }
+        &raw mut self.header
     }
 
     fn read_record(&self, read: WorkerRead, len: usize) -> Result<ReceivedRecord, Errno> {
@@ -198,28 +189,19 @@ impl Message {
     }
 }
 
-pub(crate) struct RequestSlot {
-    message: Option<Box<Message>>,
-    force_async: bool,
-}
+#[derive(Default)]
+pub(crate) struct RequestSlot(Option<Box<Message>>);
 
 impl RequestSlot {
-    pub(crate) fn new(force_async: bool) -> Self {
-        Self {
-            message: None,
-            force_async,
-        }
-    }
-
     async fn run(
         &mut self,
         fd: Rc<OwnedFd>,
         payload: Payload,
         deadline: Option<Instant>,
     ) -> Result<(Box<Message>, usize), Errno> {
-        let mut message = self.message.take().unwrap_or_else(Message::new);
+        let mut message = self.0.take().unwrap_or_else(Message::new);
         message.operation = Some(Operation { fd, payload });
-        message.run(deadline, self.force_async).await
+        message.run(deadline).await
     }
 
     pub(crate) async fn read(
@@ -236,7 +218,7 @@ impl RequestSlot {
             unreachable!();
         };
         let record = message.read_record(read, len);
-        self.message = Some(message);
+        self.0 = Some(message);
         record
     }
 
@@ -250,7 +232,7 @@ impl RequestSlot {
         let Payload::Send(write) = message.operation.take().unwrap().payload else {
             unreachable!();
         };
-        self.message = Some(message);
+        self.0 = Some(message);
         Ok((write, len))
     }
 }

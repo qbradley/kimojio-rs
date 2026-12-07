@@ -553,7 +553,8 @@ mod tests {
         let (socket, _peer) = UnixStream::pair().unwrap();
         let duplicate = socket.try_clone().unwrap();
         let ssl =
-            TlsServer::from_socket(Ssl::new(&context).unwrap(), socket.into(), false).unwrap();
+            TlsServer::from_completion_socket(Ssl::new(&context).unwrap(), socket.into(), false)
+                .unwrap();
         assert!(matches!(
             TlsStream::new_tlsstream(ssl, duplicate.into()),
             Err(Errno::INVAL)

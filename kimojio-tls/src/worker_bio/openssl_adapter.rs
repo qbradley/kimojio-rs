@@ -5,13 +5,11 @@
 
 #![deny(unsafe_op_in_unsafe_fn, clippy::undocumented_unsafe_blocks)]
 
-use super::super::{
-    RecordType, RequestType, TlsServerError, ffi, get_ssl_error, record_control::RecordControl,
-};
-use super::{Control, ReadChunk, WorkerBio, WorkerDirections};
+use super::super::{TlsServerError, ffi, get_ssl_error};
+use super::{Control, ReadChunk, WorkerBio};
 use foreign_types_shared::ForeignType;
 use openssl::ssl::{Ssl, SslRef};
-use rustix::net::{SendFlags, Shutdown, send, shutdown};
+use rustix::net::{Shutdown, shutdown};
 use rustix_uring::Errno;
 use std::marker::PhantomData;
 use std::mem::MaybeUninit;
@@ -34,6 +32,7 @@ enum SocketControl {
     ReceiveOffloaded = GET_KTLS_RECV,
 }
 
+#[cfg(test)]
 unsafe extern "C" {
     fn BIO_test_flags(bio: *const ffi::BIO, flags: c_int) -> c_int;
 }
@@ -61,17 +60,11 @@ impl Drop for State {
 }
 
 impl WorkerSsl {
-    pub(in super::super) fn new(
-        ssl: Ssl,
-        fd: OwnedFd,
-        directions: WorkerDirections,
-    ) -> Result<Self, TlsServerError> {
+    pub(in super::super) fn new(ssl: Ssl, fd: OwnedFd) -> Result<Self, TlsServerError> {
         let native = NativeBio::new(fd)?;
         let method = Method::new()?;
         let wrapper = method.create_bio()?;
-        let state = State(NonNull::from(Box::leak(Box::new(WorkerBio::new(
-            native, directions,
-        )))));
+        let state = State(NonNull::from(Box::leak(Box::new(WorkerBio::new(native)))));
         // SAFETY: wrapper is live and has no data. State owns this allocation
         // until after SSL and its wrapper are freed.
         unsafe { ffi::BIO_set_data(wrapper.0.as_ptr(), state.0.as_ptr().cast()) };
@@ -188,15 +181,6 @@ impl NativeBio {
         let _ = shutdown(&self.fd, Shutdown::Both);
     }
 
-    fn send(&self, input: &[u8], request_type: RequestType) -> Result<usize, Errno> {
-        match request_type {
-            RequestType::ApplicationData => {
-                send(&self.fd, input, SendFlags::DONTWAIT | SendFlags::NOSIGNAL)
-            }
-            RequestType::Explicit(record_type) => send_typed(&self.fd, input, record_type),
-        }
-    }
-
     pub(super) fn receive_offloaded(&self) -> bool {
         self.ctrl_without_pointer(SocketControl::ReceiveOffloaded) > 0
     }
@@ -216,34 +200,10 @@ fn ssl_error() -> TlsServerError {
     TlsServerError::TlsError(get_ssl_error())
 }
 
-fn send_typed(fd: &OwnedFd, input: &[u8], record_type: RecordType) -> Result<usize, Errno> {
-    let mut iov = libc::iovec {
-        iov_base: input.as_ptr().cast_mut().cast(),
-        iov_len: input.len(),
-    };
-    let control = RecordControl::send(record_type);
-    // SAFETY: msghdr has only raw pointers, integers, and padding. Zero
-    // initializes the unused address fields, flags, and private libc fields.
-    let mut msg: libc::msghdr = unsafe { std::mem::zeroed() };
-    msg.msg_iov = &raw mut iov;
-    msg.msg_iovlen = 1;
-    msg.msg_control = (&raw const control).cast_mut().cast();
-    msg.msg_controllen = RecordControl::SEND_LEN as _;
-    // SAFETY: the owned fd stays open. sendmsg reads the initialized slice and
-    // control message within their lengths and retains no pointers on return.
-    let amount = unsafe {
-        libc::sendmsg(
-            fd.as_raw_fd(),
-            &msg,
-            libc::MSG_DONTWAIT | libc::MSG_NOSIGNAL,
-        )
-    };
-    usize::try_from(amount).map_err(|_| Errno::from_raw_os_error(errno()))
-}
-
 struct Bio<'a>(NonNull<ffi::BIO>, PhantomData<&'a ffi::BIO>);
 
 impl Bio<'_> {
+    #[cfg(test)]
     fn read(&self, output: &mut [MaybeUninit<u8>]) -> c_int {
         let len = c_int::try_from(output.len()).expect("BIO read length fits in c_int");
         // SAFETY: this BIO is live and output is exclusive writable storage
@@ -258,6 +218,7 @@ impl Bio<'_> {
         unsafe { ffi::BIO_ctrl(self.0.as_ptr(), command, num, ptr) }
     }
 
+    #[cfg(test)]
     fn flags(&self) -> c_int {
         // SAFETY: the BIO is live, and this call reads only its flags.
         unsafe { BIO_test_flags(self.0.as_ptr(), RETRY_FLAGS) }
@@ -278,25 +239,16 @@ impl Bio<'_> {
                 amount as c_int
             }
             Err(error) => {
-                let flags = if matches!(error, Errno::AGAIN | Errno::INTR) {
-                    retry
-                } else {
-                    0
-                };
+                let flags = if error == Errno::AGAIN { retry } else { 0 };
                 self.set_flags(flags);
                 set_errno(error.raw_os_error());
                 -1
             }
         }
     }
-
-    fn copy_retry_flags(&self, source: Bio<'_>) {
-        let saved_errno = errno();
-        self.set_flags(source.flags());
-        set_errno(saved_errno);
-    }
 }
 
+#[cfg(test)]
 fn errno() -> c_int {
     // SAFETY: libc returns the live errno slot for this thread.
     unsafe { *libc::__errno_location() }
@@ -345,8 +297,9 @@ unsafe extern "C" fn read(bio: *mut ffi::BIO, output: *mut c_char, len: c_int) -
     // callback. MaybeUninit permits unwritten bytes, and the slice never escapes.
     let output =
         unsafe { std::slice::from_raw_parts_mut(output.cast::<MaybeUninit<u8>>(), len as usize) };
-    if state.use_read_worker() {
-        let result = state.read_record(output.len()).map(|record| {
+    let result = state
+        .read_record(output.len(), || state.native.receive_offloaded())
+        .map(|record| {
             let Some(ReadChunk { header, bytes, len }) = record else {
                 return 0;
             };
@@ -360,11 +313,7 @@ unsafe extern "C" fn read(bio: *mut ffi::BIO, output: *mut c_char, len: c_int) -
             state.recycle_read(bytes);
             offset + len
         });
-        return bio.0.result(result, RETRY_READ);
-    }
-    let ret = state.native.bio.borrow().read(output);
-    bio.0.copy_retry_flags(state.native.bio.borrow());
-    ret
+    bio.0.result(result, RETRY_READ)
 }
 
 unsafe extern "C" fn write(bio: *mut ffi::BIO, input: *const c_char, len: c_int) -> c_int {
@@ -385,23 +334,7 @@ unsafe extern "C" fn write(bio: *mut ffi::BIO, input: *const c_char, len: c_int)
     // SAFETY: OpenSSL supplies len initialized, readable bytes for the call.
     // The slice never escapes. Staged requests copy the bytes they retain.
     let input = unsafe { std::slice::from_raw_parts(input.cast::<u8>(), len as usize) };
-    if state.use_write_worker() {
-        return bio.0.result(state.write_record(input), RETRY_WRITE);
-    }
-    let request_type = state.request_type.get();
-    let result = state.native.send(input, request_type);
-    // Linux sends typed records atomically. Do not retry a partial control
-    // record if the socket ever violates that contract.
-    if matches!(request_type, RequestType::Explicit(_))
-        && result.is_ok_and(|amount| amount != input.len())
-    {
-        state.abort();
-        return bio.0.result(Err(Errno::IO), RETRY_WRITE);
-    }
-    if result.is_ok() {
-        state.did_write();
-    }
-    bio.0.result(result, RETRY_WRITE)
+    bio.0.result(state.write_record(input), RETRY_WRITE)
 }
 
 unsafe extern "C" fn ctrl(
@@ -421,9 +354,7 @@ unsafe extern "C" fn ctrl(
             let native = state.native.bio.borrow();
             // SAFETY: the caller supplies arguments for this native socket BIO
             // command. We forward them unchanged and never retain the pointer.
-            let ret = unsafe { native.ctrl(command, num, ptr) };
-            bio.0.copy_retry_flags(native);
-            ret
+            unsafe { native.ctrl(command, num, ptr) }
         }
         Control::Return(value) => value,
         Control::Reject(error) => {

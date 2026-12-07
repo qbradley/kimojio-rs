@@ -104,76 +104,53 @@ fn server_context(version: SslVersion) -> SslContextBuilder {
 
 /// Complete requests with the same Linux ancillary ABI the runtime uses. These
 /// tests exercise OpenSSL integration, not the runtime's io_uring scheduling.
-fn service_workers(tls: &TlsServer, reads: &mut usize, writes: &mut usize) {
+fn service_request(tls: &TlsServer, response: Response) -> Result<(), TlsServerError> {
     let fd = tls.socket_bio_fd().unwrap();
-    if let Some((request, claim)) = tls.take_worker_write() {
-        assert_ne!(
-            request.request_type(),
-            RequestType::Explicit(RecordType::HANDSHAKE)
-        );
-        *writes += 1;
-        let deadline = Instant::now() + Duration::from_secs(5);
-        loop {
-            let result = send_record(fd, &request);
-            if result != Err(Errno::AGAIN) {
-                claim.complete((request, result));
-                break;
-            }
-            assert!(Instant::now() < deadline, "worker send timed out");
-            std::thread::sleep(Duration::from_millis(1));
+    match response {
+        Response::WantWrite => {
+            let (request, claim) = tls.take_worker_write().unwrap();
+            let amount = send_record(fd, &request).map_err(TlsServerError::Errno)?;
+            claim.complete((request, amount));
         }
-    }
-    if let Some((read, claim)) = tls.take_worker_read() {
-        *reads += 1;
-        let mut bytes = read.buffer;
-        bytes.resize(read.max_len, 0);
-        let deadline = Instant::now() + Duration::from_secs(5);
-        loop {
-            match recv_record(fd, &mut bytes) {
-                Ok(record) => {
-                    claim.complete(Ok(record));
-                    break;
+        Response::WantRead => {
+            let (read, claim) = tls.take_worker_read().unwrap();
+            let mut bytes = read.buffer;
+            bytes.resize(read.max_len, 0);
+            let record = if read.offloaded {
+                recv_record(fd, &mut bytes).map_err(TlsServerError::Errno)?
+            } else {
+                let (_, len) =
+                    rustix::net::recv(fd, bytes.as_mut_slice(), rustix::net::RecvFlags::empty())
+                        .map_err(TlsServerError::Errno)?;
+                if len == 0 {
+                    ReceivedRecord::Eof
+                } else {
+                    ReceivedRecord::Wire { bytes, len }
                 }
-                Err(Errno::AGAIN) => {}
-                Err(error) => {
-                    claim.complete(Err(error));
-                    break;
-                }
-            }
-            assert!(Instant::now() < deadline, "worker receive timed out");
-            std::thread::sleep(Duration::from_millis(1));
+            };
+            claim.complete(record);
         }
+        _ => unreachable!("expected a BIO request"),
     }
+    Ok(())
 }
 
 fn drive(
     tls: &mut TlsServer,
     mut operation: impl FnMut(&mut TlsServer) -> Response,
-    reads: &mut usize,
-    writes: &mut usize,
 ) -> Result<usize, TlsServerError> {
     let deadline = Instant::now() + Duration::from_secs(5);
     loop {
         match operation(tls) {
             Response::Success(amount) => return Ok(amount),
-            Response::WantRead | Response::WantWrite => {
-                service_workers(tls, reads, writes);
+            response @ (Response::WantRead | Response::WantWrite) => {
+                service_request(tls, response)?;
                 assert!(Instant::now() < deadline, "TLS operation timed out");
-                std::thread::sleep(Duration::from_millis(1));
             }
             Response::Fail(error) => return Err(error),
             Response::Eof => panic!("unexpected EOF"),
         }
     }
-}
-
-fn request_key_update(ssl: &SslRef) {
-    unsafe extern "C" {
-        fn SSL_key_update(ssl: *mut ffi::SSL, update_type: c_int) -> c_int;
-    }
-    // SAFETY: ssl is live, driving an established TLS 1.3 connection in this
-    // thread. 1 is SSL_KEY_UPDATE_REQUESTED. OpenSSL retains no caller memory.
-    assert_eq!(unsafe { SSL_key_update(ssl.as_ptr(), 1) }, 1);
 }
 
 fn configure_fragmented_ticket(context: &mut SslContextBuilder) {
@@ -205,6 +182,12 @@ fn worker_read_delivers_fragmented_post_handshake_ticket() {
     let ssl = Ssl::new(&context.build()).unwrap();
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let socket = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+    socket
+        .set_read_timeout(Some(Duration::from_secs(5)))
+        .unwrap();
+    socket
+        .set_write_timeout(Some(Duration::from_secs(5)))
+        .unwrap();
     let (peer, _) = listener.accept().unwrap();
     peer.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
     peer.set_write_timeout(Some(Duration::from_secs(5)))
@@ -224,39 +207,31 @@ fn worker_read_delivers_fragmented_post_handshake_ticket() {
     let mut context = SslContext::builder(SslMethod::tls_client()).unwrap();
     context.set_ciphersuites("TLS_AES_128_GCM_SHA256").unwrap();
     let ssl = Ssl::new(&context.build()).unwrap();
-    let mut tls = TlsServer::from_worker_socket(ssl, socket.into(), false, true, false).unwrap();
-    let (mut reads, mut writes) = (0, 0);
-    drive(
-        &mut tls,
-        TlsServer::client_side_handshake,
-        &mut reads,
-        &mut writes,
-    )
-    .unwrap();
+    let mut tls = TlsServer::from_completion_socket(ssl, socket.into(), false).unwrap();
+    drive(&mut tls, TlsServer::client_side_handshake).unwrap();
     let (_, rx) = tls.ktls_offload();
     if std::env::var_os("KIMOJIO_REQUIRE_KTLS").is_some() {
         assert!(rx, "expected RX offload");
     }
-    drive(&mut tls, |tls| tls.write(b"?"), &mut reads, &mut writes).unwrap();
+    drive(&mut tls, |tls| tls.write(b"?")).unwrap();
     let mut output = [0; 12];
     let mut read_while_processing_ticket = false;
     let deadline = Instant::now() + Duration::from_secs(5);
     let amount = loop {
         match tls.read(&mut output) {
             Response::Success(amount) => break amount,
-            Response::WantRead | Response::WantWrite => {
-                let before = reads;
-                service_workers(&tls, &mut reads, &mut writes);
-                read_while_processing_ticket |= reads > before && !tls.get_ssl().is_init_finished();
+            response @ (Response::WantRead | Response::WantWrite) => {
+                read_while_processing_ticket |=
+                    matches!(response, Response::WantRead) && !tls.get_ssl().is_init_finished();
+                service_request(&tls, response).unwrap();
                 assert!(
                     Instant::now() < deadline,
                     "fragmented ticket stalled the read"
                 );
-                std::thread::sleep(Duration::from_millis(1));
             }
             Response::Fail(error) => {
                 panic!(
-                    "read failed after ticket ({reads} worker reads): {error:?}; socket errno: {}",
+                    "read failed after ticket: {error:?}; socket errno: {}",
                     std::io::Error::last_os_error(),
                 )
             }
@@ -270,7 +245,7 @@ fn worker_read_delivers_fragmented_post_handshake_ticket() {
             "the ticket did not cross a worker read"
         );
     }
-    drive(&mut tls, |tls| tls.write(b"!"), &mut reads, &mut writes).unwrap();
+    drive(&mut tls, |tls| tls.write(b"!")).unwrap();
     server.join().unwrap();
 }
 
@@ -279,9 +254,12 @@ fn worker_bio_callbacks_survive_moving_the_unique_owner() {
     let (socket, mut peer) = std::os::unix::net::UnixStream::pair().unwrap();
     let context = SslContext::builder(SslMethod::tls()).unwrap().build();
     let ssl = Ssl::new(&context).unwrap();
-    let mut tls = TlsServer::from_worker_socket(ssl, socket.into(), false, true, true).unwrap();
+    let mut tls = TlsServer::from_completion_socket(ssl, socket.into(), false).unwrap();
 
     std::thread::spawn(move || {
+        let response = tls.client_side_handshake();
+        assert!(matches!(response, Response::WantWrite));
+        service_request(&tls, response).unwrap();
         assert!(matches!(tls.client_side_handshake(), Response::WantRead));
     })
     .join()
@@ -290,102 +268,4 @@ fn worker_bio_callbacks_survive_moving_the_unique_owner() {
     let mut record_header = [0; 5];
     peer.read_exact(&mut record_header).unwrap();
     assert_eq!(record_header[0], RecordType::HANDSHAKE.as_byte());
-}
-
-#[test]
-fn worker_key_update_matches_direct_socket_io() {
-    let server_context = server_context(SslVersion::TLS1_3).build();
-    let mut baseline = None;
-    for workers in [false, true] {
-        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-        let socket = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
-        let (peer, _) = listener.accept().unwrap();
-        peer.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
-        peer.set_write_timeout(Some(Duration::from_secs(5)))
-            .unwrap();
-        let ssl = Ssl::new(&server_context).unwrap();
-        let server = std::thread::spawn(move || {
-            let mut peer = SslStream::new(ssl, peer).unwrap();
-            peer.accept().unwrap();
-            let mut start = [0];
-            peer.read_exact(&mut start).unwrap();
-            request_key_update(peer.ssl());
-            peer.write_all(b"new key").unwrap();
-            // Providers without kTLS rekey support can send a fatal alert.
-            let mut reply = [0];
-            peer.read(&mut reply)
-                .ok()
-                .filter(|&amount| amount == 1)
-                .map(|_| reply[0])
-        });
-        let mut context = SslContext::builder(SslMethod::tls()).unwrap();
-        context.set_ciphersuites("TLS_AES_128_GCM_SHA256").unwrap();
-        let ssl = Ssl::new(&context.build()).unwrap();
-        let mut tls =
-            TlsServer::from_worker_socket(ssl, socket.into(), false, workers, workers).unwrap();
-        let (mut reads, mut writes) = (0, 0);
-        drive(
-            &mut tls,
-            TlsServer::client_side_handshake,
-            &mut reads,
-            &mut writes,
-        )
-        .unwrap();
-        let offload = tls.ktls_offload();
-        drive(&mut tls, |tls| tls.write(b"?"), &mut reads, &mut writes).unwrap();
-        assert_eq!(writes > 0, workers && offload.0, "application TX");
-        let deadline = Instant::now() + Duration::from_secs(5);
-        let mut output = [0; 7];
-        let outcome = loop {
-            match tls.read(&mut output) {
-                Response::Success(amount) => {
-                    assert_eq!(&output[..amount], b"new key");
-                    break "success".to_owned();
-                }
-                Response::Fail(TlsServerError::TlsError(errors)) => {
-                    break errors
-                        .errors()
-                        .iter()
-                        .map(|error| error.reason().unwrap_or("unknown"))
-                        .collect::<Vec<_>>()
-                        .join(", ");
-                }
-                Response::Fail(error) => panic!("unexpected failure: {error}"),
-                Response::Eof => panic!("unexpected EOF"),
-                Response::WantRead | Response::WantWrite => {
-                    service_workers(&tls, &mut reads, &mut writes);
-                    assert!(Instant::now() < deadline);
-                    std::thread::sleep(Duration::from_millis(1));
-                }
-            }
-        };
-        eprintln!("KeyUpdate workers={workers} offload={offload:?}: {outcome}");
-        let succeeded = outcome == "success";
-        assert_eq!(reads > 0, workers && offload.1, "RX");
-        if !workers {
-            assert_eq!(writes, 0);
-        }
-        if std::env::var_os("KIMOJIO_REQUIRE_KTLS").is_some() {
-            assert_eq!(offload, (true, true));
-            assert!(succeeded, "KeyUpdate failed: {outcome}");
-        }
-        if succeeded {
-            assert_eq!(
-                drive(&mut tls, |tls| tls.write(b"!"), &mut reads, &mut writes).unwrap(),
-                1
-            );
-        }
-        if let Some(baseline) = &baseline {
-            assert_eq!(&outcome, baseline);
-        } else {
-            baseline = Some(outcome);
-        }
-        tls.abort_socket();
-        let reply = server.join().unwrap();
-        if succeeded {
-            assert_eq!(reply, Some(b'!'));
-        } else {
-            assert_eq!(reply, None);
-        }
-    }
 }

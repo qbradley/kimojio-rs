@@ -97,8 +97,8 @@ pub enum ReceivedRecord {
 }
 
 type FinishWorker<T> = fn(&TlsServerInner, T);
-type ReadClaim<'a> = WorkerCompletion<'a, Result<ReceivedRecord, Errno>>;
-type WriteClaim<'a> = WorkerCompletion<'a, (WorkerWrite, Result<usize, Errno>)>;
+type ReadClaim<'a> = WorkerCompletion<'a, ReceivedRecord>;
+type WriteClaim<'a> = WorkerCompletion<'a, (WorkerWrite, usize)>;
 
 /// A claim on one worker request. Dropping it without a result aborts its socket.
 #[must_use]
@@ -547,41 +547,6 @@ impl TlsServer {
         })
     }
 
-    /// Creates a nonblocking TLS connection directly on a socket.
-    ///
-    /// The handle owns the socket. OpenSSL 3 enables kTLS when the kernel,
-    /// OpenSSL build, and negotiated cipher support it; otherwise OpenSSL
-    /// encrypts and decrypts in userspace. The context is not modified.
-    /// Do not clear `O_NONBLOCK` through another descriptor for this socket.
-    pub fn from_socket(
-        ssl: Ssl,
-        socket: OwnedFd,
-        is_server: bool,
-    ) -> Result<TlsServer, TlsServerError> {
-        Self::from_worker_socket(ssl, socket, is_server, false, false)
-    }
-
-    /// Creates a native socket TLS connection with optional worker kTLS I/O.
-    ///
-    /// After the handshake, opted-in, actively offloaded directions expose
-    /// owned requests through `take_worker_read` and `take_worker_write`.
-    /// Handshakes and unsupported directions use synchronous nonblocking I/O.
-    /// Do not clear `O_NONBLOCK` through another descriptor for this socket.
-    pub fn from_worker_socket(
-        ssl: Ssl,
-        socket: OwnedFd,
-        is_server: bool,
-        read_worker: bool,
-        write_worker: bool,
-    ) -> Result<TlsServer, TlsServerError> {
-        Self::new_socket(
-            ssl,
-            socket,
-            is_server,
-            worker_bio::WorkerDirections::from_flags(read_worker, write_worker),
-        )
-    }
-
     /// Creates a socket BIO whose reads and writes must be serviced by the caller.
     ///
     /// Service `WantRead` and `WantWrite` with the corresponding owned request,
@@ -591,30 +556,12 @@ impl TlsServer {
     /// change its status flags through another descriptor. On I/O failure, drop
     /// the request's claim to abort the BIO and return the error to the caller.
     pub fn from_completion_socket(
-        ssl: Ssl,
-        socket: OwnedFd,
-        is_server: bool,
-    ) -> Result<TlsServer, TlsServerError> {
-        Self::new_socket(
-            ssl,
-            socket,
-            is_server,
-            worker_bio::WorkerDirections::Completion,
-        )
-    }
-
-    fn new_socket(
         mut ssl: Ssl,
         socket: OwnedFd,
         is_server: bool,
-        directions: worker_bio::WorkerDirections,
     ) -> Result<TlsServer, TlsServerError> {
         let flags = rustix::fs::fcntl_getfl(&socket).map_err(TlsServerError::Errno)?;
-        let mut new_flags = flags;
-        new_flags.set(
-            rustix::fs::OFlags::NONBLOCK,
-            !matches!(directions, worker_bio::WorkerDirections::Completion),
-        );
+        let new_flags = flags - rustix::fs::OFlags::NONBLOCK;
         if flags != new_flags {
             rustix::fs::fcntl_setfl(&socket, new_flags).map_err(TlsServerError::Errno)?;
         }
@@ -626,7 +573,7 @@ impl TlsServer {
         }
         ssl_ffi::configure_socket(&mut ssl);
 
-        let bio = worker_bio::WorkerSsl::new(ssl, socket, directions)?;
+        let bio = worker_bio::WorkerSsl::new(ssl, socket)?;
         Ok(TlsServer {
             inner: Box::new(TlsServerInner {
                 transport: Transport::Socket(SocketBio {
@@ -674,11 +621,6 @@ macro_rules! impl_tls_server_methods {
                 self.inner.ktls_offload()
             }
 
-            /// Reports effective worker I/O in transmit, receive order.
-            pub fn worker_directions(&self) -> (bool, bool) {
-                self.inner.worker_directions()
-            }
-
             /// Claims a pending receive and returns its buffer and receive mode.
             pub fn take_worker_read(&self) -> Option<(WorkerRead, ReadClaim<'_>)> {
                 self.inner.take_worker_read()
@@ -688,15 +630,6 @@ macro_rules! impl_tls_server_methods {
             /// Return the original request with the result once the kernel no longer uses it.
             pub fn take_worker_write(&self) -> Option<(WorkerWrite, WriteClaim<'_>)> {
                 self.inner.take_worker_write()
-            }
-
-            /// Aborts an outstanding socket write and disables further TLS I/O.
-            ///
-            /// Call this when abandoning a write that returned `WantRead` or
-            /// `WantWrite`. The shutdown wakes the other split handle.
-            /// Buffered handles and sockets without pending writes are unchanged.
-            pub fn abort_socket_write(&self) {
-                self.inner.abort_socket_write()
             }
 
             /// Disables socket TLS I/O and shuts down both directions.
@@ -722,7 +655,7 @@ macro_rules! impl_tls_server_methods {
             /// Writes plaintext, staging at most 16 KiB for a socket BIO.
             ///
             /// After `WantRead` or `WantWrite`, retry with the same plaintext
-            /// prefix or call `abort_socket_write`. A different prefix aborts
+            /// prefix or call `abort_socket`. A different prefix aborts
             /// the socket. The caller's allocation need not remain alive.
             pub fn write(&mut self, buffer: &[u8]) -> Response {
                 self.inner.write(buffer)
@@ -793,12 +726,7 @@ impl TlsServerInner {
         ))
     }
 
-    fn worker_directions(&self) -> (bool, bool) {
-        self.worker()
-            .map_or((false, false), worker_bio::WorkerBio::directions)
-    }
-
-    fn finish_worker_read(&self, result: Result<ReceivedRecord, Errno>) {
+    fn finish_worker_read(&self, result: ReceivedRecord) {
         self.worker().unwrap().finish_read(result);
     }
 
@@ -813,28 +741,13 @@ impl TlsServerInner {
         ))
     }
 
-    fn finish_worker_write(&self, (request, result): (WorkerWrite, Result<usize, Errno>)) {
+    fn finish_worker_write(&self, (request, result): (WorkerWrite, usize)) {
         self.worker().unwrap().finish_write(request, result);
     }
 
     fn abort_socket(&self) {
         if let Some(worker) = self.worker() {
             worker.abort();
-        }
-    }
-
-    fn abort_socket_write(&self) {
-        let Transport::Socket(socket) = &self.transport else {
-            return;
-        };
-        if socket
-            .write
-            .borrow()
-            .as_ref()
-            .is_some_and(|write| write.pending != 0)
-            || socket.bio.state().write_pending()
-        {
-            socket.bio.state().abort();
         }
     }
 
@@ -857,7 +770,6 @@ impl TlsServerInner {
             return None;
         };
         let state = socket.bio.state();
-        state.update_handshake(socket.bio.ssl().is_init_finished());
         state
             .is_aborted()
             .then_some(Response::Fail(TlsServerError::Errno(Errno::PIPE)))
@@ -1010,8 +922,7 @@ impl TlsServerInner {
                 write.buffer[..write.pending].copy_from_slice(&buffer[..write.pending]);
             }
         } else if buffer.get(..write.pending) != Some(&write.buffer[..write.pending]) {
-            drop(staging);
-            self.abort_socket_write();
+            socket.bio.state().abort();
             return Response::Fail(TlsServerError::Errno(Errno::INVAL));
         }
         // SAFETY: this handle drives SSL on one thread. The socket owns the
@@ -1021,10 +932,7 @@ impl TlsServerInner {
         match response {
             Response::Success(_) => write.pending = 0,
             Response::WantRead | Response::WantWrite => {}
-            _ => {
-                drop(staging);
-                self.abort_socket_write();
-            }
+            _ => socket.bio.state().abort(),
         }
         response
     }
@@ -1214,22 +1122,18 @@ mod tests {
         let ctx = SslContext::builder(SslMethod::tls()).unwrap().build();
         let ssl = Ssl::new(&ctx).unwrap();
         (
-            TlsServer::from_socket(ssl, socket.into(), is_server).unwrap(),
+            TlsServer::from_completion_socket(ssl, socket.into(), is_server).unwrap(),
             peer,
         )
     }
 
     #[test]
-    fn socket_transport_is_nonblocking_and_does_not_alternate_wants() {
+    fn socket_handshake_yields_until_the_staged_receive_completes() {
         let (mut server, _peer) = test_socket_server(true);
-        assert!(
-            rustix::fs::fcntl_getfl(server.socket_bio_fd().unwrap())
-                .unwrap()
-                .contains(rustix::fs::OFlags::NONBLOCK)
-        );
         for _ in 0..3 {
             assert!(matches!(server.server_side_handshake(), Response::WantRead));
         }
+        assert!(server.take_worker_read().is_some());
         assert_eq!(server.ktls_offload(), (false, false));
         assert!(server.read_lease().is_none());
         assert!(server.write_lease().is_none());
@@ -1277,10 +1181,10 @@ mod tests {
         let (server, _peer) = test_socket_server(false);
         let (mut read, mut write) = server.split();
         let data = vec![42; 32 * 1024];
-        assert!(matches!(write.write(&data), Response::WantRead));
+        assert!(matches!(write.write(&data), Response::WantWrite));
         drop(data);
-        assert!(matches!(write.write(&[42; 16 * 1024]), Response::WantRead));
-        write.abort_socket_write();
+        assert!(matches!(write.write(&[42; 16 * 1024]), Response::WantWrite));
+        write.abort_socket();
         assert!(matches!(
             read.read(&mut [0]),
             Response::Fail(TlsServerError::Errno(Errno::PIPE))
@@ -1294,13 +1198,7 @@ mod tests {
     #[test]
     fn mismatched_socket_write_retry_aborts_connection() {
         let (mut server, _peer) = test_socket_server(false);
-        assert!(matches!(server.write(b"first"), Response::WantRead));
-        let crate::Transport::Socket(socket) = &server.inner.transport else {
-            unreachable!();
-        };
-        let staging = socket.write.borrow();
-        assert_eq!(staging.as_ref().unwrap().buffer.len(), b"first".len());
-        drop(staging);
+        assert!(matches!(server.write(b"first"), Response::WantWrite));
         assert!(matches!(
             server.write(b"other"),
             Response::Fail(TlsServerError::Errno(Errno::INVAL))
@@ -1309,35 +1207,6 @@ mod tests {
             server.client_side_handshake(),
             Response::Fail(TlsServerError::Errno(Errno::PIPE))
         ));
-    }
-
-    #[test]
-    fn socket_calls_survive_default_sigpipe_disposition() {
-        const CHILD: &str = "KIMOJIO_TLS_SIGPIPE_CHILD";
-        if std::env::var_os(CHILD).is_some() {
-            // SAFETY: SIG_DFL is a valid disposition for SIGPIPE. Only the
-            // dedicated test subprocess changes its process-wide disposition.
-            unsafe { libc::signal(libc::SIGPIPE, libc::SIG_DFL) };
-            let context = SslContext::builder(SslMethod::tls()).unwrap().build();
-            for worker in [false, true] {
-                let (socket, peer) = std::os::unix::net::UnixStream::pair().unwrap();
-                let ssl = Ssl::new(&context).unwrap();
-                let mut server =
-                    TlsServer::from_worker_socket(ssl, socket.into(), false, worker, worker)
-                        .unwrap();
-                drop(peer);
-                assert!(matches!(server.client_side_handshake(), Response::Fail(_)));
-            }
-            return;
-        }
-        let mut child = std::process::Command::new(std::env::current_exe().unwrap());
-        child
-            .args([
-                "--exact",
-                "tests::socket_calls_survive_default_sigpipe_disposition",
-            ])
-            .env(CHILD, "1");
-        assert!(child.status().unwrap().success());
     }
 
     #[test]

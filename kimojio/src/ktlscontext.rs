@@ -17,38 +17,15 @@ use crate::{Errno, OwnedFd};
 /// If OpenSSL cannot offload a direction with the negotiated parameters, that
 /// direction continues to use OpenSSL's userspace record layer.
 ///
-/// All socket reads and writes complete through io_uring. The worker settings
-/// change where io_uring starts the operation. They do not enable offload.
+/// All socket reads and writes start on io_uring workers.
 pub struct KTlsContext {
     ssl: SslContext,
-    async_read: bool,
-    async_write: bool,
 }
 
 impl KTlsContext {
     /// Uses an OpenSSL context for negotiation, credentials, and peer verification.
     pub fn from_openssl(ssl: SslContext) -> Self {
-        Self {
-            ssl,
-            async_read: false,
-            async_write: false,
-        }
-    }
-
-    /// Starts receives on io_uring kernel workers, including during the handshake.
-    ///
-    /// The default is `false`, which leaves scheduling to io_uring.
-    pub fn with_async_read(mut self, enabled: bool) -> Self {
-        self.async_read = enabled;
-        self
-    }
-
-    /// Starts sends on io_uring kernel workers, including during the handshake.
-    ///
-    /// The default is `false`, which leaves scheduling to io_uring.
-    pub fn with_async_write(mut self, enabled: bool) -> Self {
-        self.async_write = enabled;
-        self
+        Self { ssl }
     }
 
     /// Performs a TLS client handshake on a connected TCP socket.
@@ -88,6 +65,6 @@ impl KTlsContext {
         }
         let ssl = Ssl::new(&self.ssl).map_err(as_openssl_error)?;
         let tls = TlsServer::from_completion_socket(ssl, socket, server).map_err(as_io_error)?;
-        KTlsStream::handshake(tls, server, deadline, self.async_read, self.async_write).await
+        KTlsStream::handshake(tls, server, deadline).await
     }
 }

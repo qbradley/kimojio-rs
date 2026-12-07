@@ -63,9 +63,7 @@ The `tls` Cargo feature includes `KTlsContext` and `KTlsStream` for Linux TCP so
 ```rust
 use kimojio::ktlscontext::KTlsContext;
 
-let ctx = KTlsContext::from_openssl(ssl_context)
-    .with_async_read(false)
-    .with_async_write(true);
+let ctx = KTlsContext::from_openssl(ssl_context);
 let stream = ctx.client(connected_socket, deadline).await?;
 let offload = stream.ktls_offload();
 ```
@@ -73,20 +71,14 @@ let offload = stream.ktls_offload();
 `KTlsContext::server` accepts an established TCP socket on the server side.
 `KTlsStream` implements `AsyncStreamRead`, `AsyncStreamWrite`, and `SplittableStream`.
 
-The handshake and record layer both submit socket I/O to io_uring. Kimojio
-resumes OpenSSL when the I/O completes. It does not submit readiness polls.
-`KTlsContext` clears `O_NONBLOCK` so io_uring can wait in the kernel. Set
-deadlines through the stream API, which uses linked io_uring timeouts.
+The handshake and record layer submit socket I/O with `IOSQE_ASYNC` so
+operations start on io_uring workers. Kimojio resumes OpenSSL on completion
+and does not submit readiness polls. `KTlsContext` clears `O_NONBLOCK` so
+io_uring can wait in the kernel. Deadlines use linked io_uring timeouts.
+Dropping a pending I/O future aborts both halves of the connection.
 
-### When to use kernel workers
-
-`with_async_read(true)` and `with_async_write(true)` use `IOSQE_ASYNC` to
-start socket operations on io_uring workers. The default leaves scheduling to
-io_uring. For software kTLS, worker dispatch can take record crypto off the
-runtime thread at the cost of dispatch overhead.
-
-The settings apply during the handshake and when OpenSSL processes records in
-userspace. They do not enable kTLS or select NIC offload. `ktls_offload()`
+OpenSSL handles record crypto in any direction Linux does not offload.
+The BIO uses the same completion path in either case. `ktls_offload()`
 reports which directions use kTLS.
 
 Fallback applies to initial offload setup. A TLS 1.3 KeyUpdate on an offloaded
