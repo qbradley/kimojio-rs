@@ -1,6 +1,10 @@
 // Copyright (c) Microsoft Corporation.
 // Licensed under the MIT License.
-//! Asynchronous streams created by [`crate::ktlscontext::KTlsContext`].
+//! TLS streams driven by socket I/O completions, with optional kernel offload.
+//!
+//! The handshake and the established stream use the same BIO request driver.
+//! Each direction keeps one request in flight. OpenSSL resumes after the
+//! driver returns the completion to the BIO.
 
 use std::cell::{Cell, RefCell};
 use std::rc::Rc;
@@ -8,7 +12,7 @@ use std::time::Instant;
 
 use kimojio_tls::{Response, TlsServer, TlsServerShared};
 
-use crate::operations::{timeout_from_deadline, wait_socket_ready};
+use crate::operations::timeout_from_deadline;
 use crate::tlscontext::as_io_error;
 use crate::{
     AsyncLock, AsyncStreamRead, AsyncStreamWrite, Errno, OwnedFd, SplittableStream, ktls_io,
@@ -17,7 +21,7 @@ use crate::{
 
 /// A TLS stream over TCP with optional kernel record encryption and decryption.
 ///
-/// Canceling an in-flight worker operation aborts the connection. The operation
+/// Canceling an in-flight BIO operation aborts the connection. The operation
 /// can consume or transmit part of a record before Linux reports cancellation.
 pub struct KTlsStream {
     connection: Option<Rc<Connection>>,
@@ -59,7 +63,7 @@ struct Connection {
 
 struct Socket {
     tls: TlsServerShared,
-    worker_fd: Option<Rc<OwnedFd>>,
+    io_fd: Rc<OwnedFd>,
 }
 
 #[derive(Clone, Copy)]
@@ -70,46 +74,48 @@ enum Direction {
 
 impl KTlsStream {
     pub(crate) async fn handshake(
-        mut tls: TlsServer,
+        tls: TlsServer,
         server: bool,
         deadline: Option<Instant>,
+        async_read: bool,
+        async_write: bool,
     ) -> Result<Self, Errno> {
-        loop {
-            timeout_from_deadline(deadline)?;
-            let response = if server {
-                tls.server_side_handshake()
-            } else {
-                tls.client_side_handshake()
-            };
-            match response {
-                Response::Success(_) => break,
-                Response::Fail(error) => return Err(as_io_error(error)),
-                Response::Eof => return Err(Errno::PROTO),
-                response => {
-                    let fd = tls.socket_bio_fd().ok_or(Errno::BADF)?;
-                    wait_socket_ready(fd, matches!(response, Response::WantWrite), deadline)
-                        .await?;
-                }
-            }
-        }
-        let ssl = tls.get_ssl();
-        let tls_info = KTlsInfo {
-            version: ssl.version_str().to_owned(),
-            cipher: ssl.current_cipher().map(|cipher| cipher.name().to_owned()),
-            alpn: ssl.selected_alpn_protocol().map(<[u8]>::to_vec),
-        };
+        let io_fd = Rc::new(try_clone_owned_fd(tls.socket_bio_fd().ok_or(Errno::BADF)?)?);
         let (tls, _) = tls.split();
+        let connection = Connection {
+            socket: RefCell::new(Some(Socket { tls, io_fd })),
+            read_io: AsyncLock::new(ktls_io::RequestSlot::new(async_read)),
+            write_io: AsyncLock::new(ktls_io::RequestSlot::new(async_write)),
+            write_shutdown: Cell::new(false),
+        };
+        connection
+            .drive(deadline, |tls| {
+                let response = if server {
+                    tls.server_side_handshake()
+                } else {
+                    tls.client_side_handshake()
+                };
+                match response {
+                    Response::Eof => {
+                        Response::Fail(kimojio_tls::TlsServerError::Errno(Errno::PROTO))
+                    }
+                    response => response,
+                }
+            })
+            .await?;
+        let tls_info = {
+            let socket = connection.socket.borrow();
+            let tls = &socket.as_ref().unwrap().tls;
+            let (version, cipher) = tls.negotiated_version_and_cipher();
+            KTlsInfo {
+                version: version.to_owned(),
+                cipher: cipher.map(str::to_owned),
+                alpn: tls.selected_alpn_protocol(),
+            }
+        };
         Ok(Self {
             tls_info,
-            connection: Some(Rc::new(Connection {
-                socket: RefCell::new(Some(Socket {
-                    tls,
-                    worker_fd: None,
-                })),
-                read_io: AsyncLock::new(ktls_io::RequestSlot::default()),
-                write_io: AsyncLock::new(ktls_io::RequestSlot::default()),
-                write_shutdown: Cell::new(false),
-            })),
+            connection: Some(Rc::new(connection)),
         })
     }
 
@@ -150,60 +156,36 @@ impl Connection {
         }
     }
 
-    fn worker_fd(&self) -> Result<Rc<OwnedFd>, Errno> {
-        let mut socket = self.socket.borrow_mut();
-        let socket = socket.as_mut().ok_or(Errno::PIPE)?;
-        if let Some(fd) = &socket.worker_fd {
-            return Ok(fd.clone());
-        }
-        let fd = Rc::new(try_clone_owned_fd(
-            socket.tls.socket_bio_fd().ok_or(Errno::BADF)?,
-        )?);
-        socket.worker_fd = Some(fd.clone());
-        Ok(fd)
-    }
-
-    async fn wait(&self, direction: Direction, deadline: Option<Instant>) -> Result<(), Errno> {
-        // Keep the socket live across the wait without borrowing the SSL cell.
-        let worker = self
-            .socket
-            .borrow()
-            .as_ref()
-            .ok_or(Errno::PIPE)?
-            .tls
-            .clone();
-        let (write_worker, read_worker) = worker.worker_directions();
+    async fn complete_io(
+        &self,
+        direction: Direction,
+        deadline: Option<Instant>,
+    ) -> Result<(), Errno> {
+        let (tls, fd) = {
+            let socket = self.socket.borrow();
+            let socket = socket.as_ref().ok_or(Errno::PIPE)?;
+            (socket.tls.clone(), socket.io_fd.clone())
+        };
         match direction {
-            Direction::Read if read_worker => {
+            Direction::Read => {
                 let mut io = self.read_io.lock_with_deadline(deadline).await?;
-                let Some((read, claim)) = worker.take_worker_read() else {
+                let Some((read, claim)) = tls.take_worker_read() else {
                     // The other half serviced the same BIO request.
                     return Ok(());
                 };
-                let result = io.read(self.worker_fd()?, read, deadline).await;
-                if matches!(result, Err(Errno::TIME | Errno::TIMEDOUT | Errno::CANCELED)) {
-                    return result.map(|_| ());
-                }
-                claim.complete(result);
-                Ok(())
+                let record = io.read(fd, read, deadline).await?;
+                claim.complete(Ok(record));
             }
-            Direction::Write if write_worker => {
+            Direction::Write => {
                 let mut io = self.write_io.lock_with_deadline(deadline).await?;
-                let Some((write, claim)) = worker.take_worker_write() else {
+                let Some((write, claim)) = tls.take_worker_write() else {
                     return Ok(());
                 };
-                let (write, result) = io.write(self.worker_fd()?, write, deadline).await?;
-                if matches!(result, Err(Errno::TIME | Errno::TIMEDOUT | Errno::CANCELED)) {
-                    return result.map(|_| ());
-                }
-                claim.complete((write, result));
-                Ok(())
-            }
-            direction => {
-                let fd = worker.socket_bio_fd().ok_or(Errno::BADF)?;
-                wait_socket_ready(fd, matches!(direction, Direction::Write), deadline).await
+                let (write, len) = io.write(fd, write, deadline).await?;
+                claim.complete((write, Ok(len)));
             }
         }
+        Ok(())
     }
 
     async fn drive(
@@ -218,8 +200,8 @@ impl Connection {
                 Response::Success(n) => return Ok(n),
                 Response::Eof => return Ok(0),
                 Response::Fail(error) => return Err(as_io_error(error)),
-                Response::WantRead => self.wait(Direction::Read, deadline).await?,
-                Response::WantWrite => self.wait(Direction::Write, deadline).await?,
+                Response::WantRead => self.complete_io(Direction::Read, deadline).await?,
+                Response::WantWrite => self.complete_io(Direction::Write, deadline).await?,
             }
         }
     }
@@ -402,12 +384,13 @@ fn close(connection: &mut Option<Rc<Connection>>) -> Result<(), Errno> {
 
 #[cfg(test)]
 mod tests {
-    use std::io::IoSlice;
-    use std::net::TcpListener;
+    use std::io::{IoSlice, Read, Write};
+    use std::net::{TcpListener, TcpStream};
     use std::os::fd::AsRawFd;
     use std::time::Duration;
 
-    use openssl::ssl::{SslContext, SslMethod, SslVerifyMode, SslVersion};
+    use foreign_types_shared::ForeignTypeRef;
+    use openssl::ssl::{Ssl, SslContext, SslMethod, SslStream, SslVerifyMode, SslVersion};
 
     use super::*;
     use crate::ktlscontext::KTlsContext;
@@ -493,9 +476,12 @@ mod tests {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let addr = listener.local_addr().unwrap();
         let listener: OwnedFd = listener.into();
+        ktls_io::SUBMISSIONS.replace(Some(Vec::new()));
         let (client, server) = futures::join!(
             async {
                 let socket = create_client_socket(&addr).await.unwrap();
+                let flags = rustix::fs::fcntl_getfl(&socket).unwrap();
+                rustix::fs::fcntl_setfl(&socket, flags | rustix::fs::OFlags::NONBLOCK).unwrap();
                 client.client(socket, deadline()).await.unwrap()
             },
             async {
@@ -503,6 +489,17 @@ mod tests {
                 update_accept_socket(&socket).unwrap();
                 server.server(socket, deadline()).await.unwrap()
             },
+        );
+        let submissions = take_io_submissions();
+        assert!(
+            submissions
+                .iter()
+                .any(|entry| is_opcode(entry, opcode::Recv::CODE))
+        );
+        assert!(
+            submissions
+                .iter()
+                .any(|entry| is_opcode(entry, opcode::Send::CODE))
         );
         for stream in [&client, &server] {
             let (version, cipher) = if mode == CipherMode::Cbc {
@@ -515,11 +512,12 @@ mod tests {
             assert_eq!(info.cipher.as_deref(), Some(cipher));
             let socket = stream.connection().unwrap().socket.borrow();
             let socket = socket.as_ref().unwrap();
-            assert!(
-                socket.worker_fd.is_none(),
-                "handshake must not duplicate the socket"
-            );
             let fd = socket.tls.socket_bio_fd().unwrap();
+            assert!(
+                !rustix::fs::fcntl_getfl(fd)
+                    .unwrap()
+                    .contains(rustix::fs::OFlags::NONBLOCK)
+            );
             let offload = stream.ktls_offload();
             assert_eq!(offload.tx, kernel_enabled(fd, libc::TLS_TX));
             assert_eq!(offload.rx, kernel_enabled(fd, libc::TLS_RX));
@@ -543,6 +541,16 @@ mod tests {
         (client, server)
     }
 
+    fn take_io_submissions() -> Vec<String> {
+        let submissions = ktls_io::SUBMISSIONS.take().unwrap();
+        assert!(
+            !submissions
+                .iter()
+                .any(|entry| is_opcode(entry, opcode::PollAdd::CODE))
+        );
+        submissions
+    }
+
     #[deny(clippy::undocumented_unsafe_blocks)]
     fn kernel_enabled(fd: &OwnedFd, direction: libc::c_int) -> bool {
         let mut protocol_and_cipher = [0u8; 4];
@@ -562,10 +570,10 @@ mod tests {
     }
 
     async fn duplex(read_worker: bool, write_worker: bool, mode: CipherMode) {
+        ktls_io::MESSAGE_ALLOCATIONS.set(0);
         let (client, server) = pair(read_worker, write_worker, mode).await;
         let offloads = [client.ktls_offload(), server.ktls_offload()];
         ktls_io::SUBMISSIONS.replace(Some(Vec::new()));
-        ktls_io::MESSAGE_ALLOCATIONS.set(0);
         let (mut client_read, mut client_write) = client.split().await.unwrap();
         let (mut server_read, mut server_write) = server.split().await.unwrap();
         let send: Vec<_> = (0..256 * 1024).map(|i| (i % 251) as u8).collect();
@@ -600,43 +608,38 @@ mod tests {
         );
         assert_eq!(send, got_send);
         assert_eq!(reply, got_reply);
-        let submissions = ktls_io::SUBMISSIONS.take().unwrap();
-        let mut read_count = 0;
-        let mut write_count = 0;
-        let mut app_write_count = 0;
-        for entry in submissions {
-            if is_opcode(&entry, opcode::PollAdd::CODE) {
-                continue;
-            }
+        let submissions = take_io_submissions();
+        let mut wire_read = false;
+        let mut record_read = false;
+        let mut send = false;
+        let mut typed_send = false;
+        for entry in &submissions {
             // rustix-uring exposes these fields through Entry's Debug output.
-            assert!(entry.contains("ASYNC"), "expected IOSQE_ASYNC: {entry}");
-            if is_opcode(&entry, opcode::RecvMsg::CODE) {
-                read_count += 1;
-            } else if is_opcode(&entry, opcode::Send::CODE) {
-                app_write_count += 1;
-                write_count += 1;
-            } else if is_opcode(&entry, opcode::SendMsg::CODE) {
-                write_count += 1;
+            let force_async = if is_opcode(entry, opcode::Recv::CODE) {
+                wire_read = true;
+                read_worker
+            } else if is_opcode(entry, opcode::RecvMsg::CODE) {
+                record_read = true;
+                read_worker
+            } else if is_opcode(entry, opcode::Send::CODE) {
+                send = true;
+                write_worker
+            } else if is_opcode(entry, opcode::SendMsg::CODE) {
+                typed_send = true;
+                write_worker
             } else {
-                panic!("unexpected worker SQE: {entry}");
-            }
+                panic!("unexpected BIO SQE: {entry}");
+            };
+            assert_eq!(entry.contains("ASYNC"), force_async, "{entry}");
         }
-        assert_eq!(
-            read_count > 0,
-            read_worker && offloads.iter().any(|offload| offload.rx)
-        );
-        let expected_write = write_worker && offloads.iter().any(|offload| offload.tx);
-        assert_eq!(write_count > 0, expected_write);
-        assert_eq!(app_write_count > 0, expected_write);
+        assert!(send);
+        assert_eq!(wire_read, offloads.iter().any(|offload| !offload.rx));
+        assert_eq!(record_read, offloads.iter().any(|offload| offload.rx));
+        assert_eq!(typed_send, offloads.iter().any(|offload| offload.tx));
         assert_eq!(
             ktls_io::MESSAGE_ALLOCATIONS.get(),
-            offloads
-                .iter()
-                .map(|offload| {
-                    usize::from(read_worker && offload.rx) + usize::from(write_worker && offload.tx)
-                })
-                .sum::<usize>(),
-            "each active worker direction should allocate one message",
+            4,
+            "each direction reuses one message from handshake through shutdown",
         );
     }
 
@@ -671,11 +674,107 @@ mod tests {
     }
 
     #[crate::test]
-    async fn ktls_cancel_worker_read_aborts_connection() {
-        let (client, mut server) = pair(true, true, CipherMode::AesGcm).await;
-        if !client.ktls_offload().rx {
+    async fn ktls_key_update_uses_completion_io() {
+        unsafe extern "C" {
+            fn SSL_key_update(ssl: *mut libc::c_void, update_type: libc::c_int) -> libc::c_int;
+        }
+
+        let (cert, key) = new_self_signed_certificate(vec!["localhost".to_owned()]).unwrap();
+        let mut server = SslContext::builder(SslMethod::tls_server()).unwrap();
+        server.set_certificate(&cert).unwrap();
+        server.set_private_key(&key).unwrap();
+        server
+            .set_min_proto_version(Some(SslVersion::TLS1_3))
+            .unwrap();
+        server.set_ciphersuites("TLS_AES_128_GCM_SHA256").unwrap();
+        server.set_num_tickets(0).unwrap();
+        let ssl = Ssl::new(&server.build()).unwrap();
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let socket = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+        let (peer, _) = listener.accept().unwrap();
+        peer.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+        peer.set_write_timeout(Some(Duration::from_secs(5)))
+            .unwrap();
+        let server = std::thread::spawn(move || {
+            let mut peer = SslStream::new(ssl, peer).unwrap();
+            peer.accept().unwrap();
+            // SAFETY: the SSL is live and confined to this thread.
+            // 1 requests a KeyUpdate in both directions.
+            assert_eq!(unsafe { SSL_key_update(peer.ssl().as_ptr().cast(), 1) }, 1);
+            peer.write_all(b"new key").unwrap();
+            let mut reply = [0];
+            peer.read_exact(&mut reply).map(|()| reply)
+        });
+
+        let mut client = SslContext::builder(SslMethod::tls_client()).unwrap();
+        client.cert_store_mut().add_cert(cert).unwrap();
+        client.set_verify(SslVerifyMode::PEER);
+        let mut client = KTlsContext::from_openssl(client.build())
+            .with_async_read(true)
+            .with_async_write(true)
+            .client(socket.into(), deadline())
+            .await
+            .unwrap();
+        let offload = client.ktls_offload();
+        let require_offload = std::env::var_os("KIMOJIO_REQUIRE_KTLS").is_some();
+        if require_offload {
+            assert_eq!(offload, KTlsOffload { tx: true, rx: true });
+        }
+        ktls_io::SUBMISSIONS.replace(Some(Vec::new()));
+        let mut data = [0; 7];
+        let result = async {
+            client.read(&mut data, deadline()).await?;
+            assert_eq!(&data, b"new key");
+            client.write(b"!", deadline()).await
+        }
+        .await;
+        let submissions = take_io_submissions();
+        if !require_offload && (offload.rx || offload.tx) && result == Err(Errno::PROTO) {
+            // Older OpenSSL or Linux versions cannot replace an offloaded key.
+            drop(client);
+            assert!(server.join().unwrap().is_err());
             return;
         }
+        result.unwrap();
+        assert_eq!(server.join().unwrap().unwrap(), *b"!");
+        assert_eq!(
+            submissions
+                .iter()
+                .any(|entry| is_opcode(entry, opcode::SendMsg::CODE)),
+            offload.tx
+        );
+    }
+
+    #[crate::test]
+    async fn ktls_handshake_read_respects_deadline() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let socket = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+        let (_silent_peer, _) = listener.accept().unwrap();
+        let context = SslContext::builder(SslMethod::tls_client())
+            .unwrap()
+            .build();
+        let context = KTlsContext::from_openssl(context);
+        ktls_io::SUBMISSIONS.replace(Some(Vec::new()));
+        let deadline = crate::clock_now() + Duration::from_millis(100);
+        assert!(matches!(
+            context.client(socket.into(), Some(deadline)).await,
+            Err(Errno::TIME)
+        ));
+        assert!(
+            take_io_submissions()
+                .iter()
+                .any(|entry| is_opcode(entry, opcode::Recv::CODE))
+        );
+    }
+
+    #[crate::test]
+    async fn ktls_cancel_worker_read_aborts_connection() {
+        let (client, mut server) = pair(true, true, CipherMode::AesGcm).await;
+        let opcode = if client.ktls_offload().rx {
+            opcode::RecvMsg::CODE
+        } else {
+            opcode::Recv::CODE
+        };
         let (mut reader, mut writer) = client.split().await.unwrap();
         ktls_io::SUBMISSIONS.replace(Some(Vec::new()));
         {
@@ -684,11 +783,9 @@ mod tests {
             assert!(futures::poll!(&mut read).is_pending());
         }
         assert!(
-            ktls_io::SUBMISSIONS
-                .take()
-                .unwrap()
+            take_io_submissions()
                 .iter()
-                .any(|entry| is_opcode(entry, opcode::RecvMsg::CODE))
+                .any(|entry| is_opcode(entry, opcode))
         );
         assert_eq!(writer.write(b"x", deadline()).await, Err(Errno::PIPE));
         assert_peer_terminated(&mut server).await;
@@ -709,9 +806,6 @@ mod tests {
     #[crate::test]
     async fn ktls_cancel_worker_write_under_backpressure_aborts_connection() {
         let (mut client, mut server) = pair(true, true, CipherMode::AesGcm).await;
-        if !client.ktls_offload().tx {
-            return;
-        }
         for (stream, send) in [(&client, true), (&server, false)] {
             let socket = stream.connection().unwrap().socket.borrow();
             let fd = socket.as_ref().unwrap().tls.socket_bio_fd().unwrap();
@@ -732,9 +826,7 @@ mod tests {
             ));
         }
         assert!(
-            ktls_io::SUBMISSIONS
-                .take()
-                .unwrap()
+            take_io_submissions()
                 .iter()
                 .any(|entry| is_opcode(entry, opcode::Send::CODE))
         );
@@ -747,20 +839,18 @@ mod tests {
         let (mut client, mut server) = pair(false, true, CipherMode::AesGcm).await;
         client.write(b"x", deadline()).await.unwrap();
         server.read(&mut [0], deadline()).await.unwrap();
-        let (worker_fd, fd_path, fd_target) = {
+        let (io_fd, fd_path, fd_target) = {
             let socket = client.connection().unwrap().socket.borrow();
             let socket = socket.as_ref().unwrap();
-            let fd = &socket.worker_fd;
-            assert_eq!(fd.is_some(), client.ktls_offload().tx);
             let native_fd = socket.tls.socket_bio_fd().unwrap().as_raw_fd();
             let path = format!("/proc/self/fd/{native_fd}");
             let target = std::fs::read_link(&path).unwrap();
-            (fd.as_ref().map(Rc::downgrade), path, target)
+            (Rc::downgrade(&socket.io_fd), path, target)
         };
         let (mut reader, mut writer) = client.split().await.unwrap();
         writer.close().await.unwrap();
         assert!(reader.connection.socket.borrow().is_none());
-        assert!(worker_fd.and_then(|fd| fd.upgrade()).is_none());
+        assert!(io_fd.upgrade().is_none());
         assert_ne!(std::fs::read_link(fd_path).ok(), Some(fd_target));
         assert_eq!(
             reader.try_read(&mut [0], deadline()).await,
@@ -781,18 +871,6 @@ mod tests {
                 rustix::net::sockopt::set_socket_linger(fd, Some(Duration::ZERO)).unwrap();
             }
             drop(server);
-            let client_tls = client
-                .connection()
-                .unwrap()
-                .socket
-                .borrow()
-                .as_ref()
-                .unwrap()
-                .tls
-                .clone();
-            wait_socket_ready(client_tls.socket_bio_fd().unwrap(), false, deadline())
-                .await
-                .unwrap();
             assert!(client.shutdown().await.is_err());
         }
     }
@@ -800,11 +878,13 @@ mod tests {
     #[crate::test]
     async fn ktls_worker_read_deadline() {
         let (mut client, _server) = pair(true, false, CipherMode::AesGcm).await;
+        ktls_io::SUBMISSIONS.replace(Some(Vec::new()));
         let deadline = Instant::now() + Duration::from_millis(100);
         assert!(matches!(
             client.try_read(&mut [0], Some(deadline)).await,
             Err(Errno::TIME | Errno::TIMEDOUT)
         ));
+        take_io_submissions();
         assert_eq!(client.try_read(&mut [0], None).await, Err(Errno::PIPE));
     }
 
@@ -812,28 +892,18 @@ mod tests {
     async fn ktls_worker_lock_contention_respects_deadline() {
         let (client, _server) = pair(true, true, CipherMode::AesGcm).await;
         let connection = client.connection().unwrap();
-        let offload = client.ktls_offload();
-        {
-            let mut socket = connection.socket.borrow_mut();
-            let tls = &mut socket.as_mut().unwrap().tls;
-            // Refresh the BIO's handshake state without consuming a record.
-            assert!(matches!(tls.read(&mut []), Response::Success(0)));
-            assert_eq!(tls.worker_directions(), (offload.tx, offload.rx));
-        }
-        for (offloaded, direction, lock) in [
-            (offload.rx, Direction::Read, &connection.read_io),
-            (offload.tx, Direction::Write, &connection.write_io),
+        for (direction, lock) in [
+            (Direction::Read, &connection.read_io),
+            (Direction::Write, &connection.write_io),
         ] {
-            if offloaded {
-                let _guard = lock.try_lock().unwrap();
-                let now = crate::clock_now();
-                let result = crate::operations::timeout_at(
-                    now + Duration::from_secs(2),
-                    connection.wait(direction, Some(now + Duration::from_millis(20))),
-                )
-                .await;
-                assert_eq!(result, Ok(Err(Errno::TIMEDOUT)));
-            }
+            let _guard = lock.try_lock().unwrap();
+            let now = crate::clock_now();
+            let result = crate::operations::timeout_at(
+                now + Duration::from_secs(2),
+                connection.complete_io(direction, Some(now + Duration::from_millis(20))),
+            )
+            .await;
+            assert_eq!(result, Ok(Err(Errno::TIMEDOUT)));
         }
     }
 }

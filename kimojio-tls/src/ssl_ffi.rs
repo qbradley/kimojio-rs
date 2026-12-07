@@ -19,7 +19,7 @@ pub(super) fn configure_socket(ssl: &mut SslRef) {
     const SSL_OP_ENABLE_KTLS: u64 = 1 << 3;
     // SAFETY: ssl is live and exclusively borrowed. OpenSSL 3 defines this bit.
     unsafe { SSL_set_options(ssl.as_ptr(), SSL_OP_ENABLE_KTLS) };
-    // Handle control records before asking the runtime to wait for readability.
+    // Handle control records before yielding for more socket input.
     // SAFETY: ssl is live and SSL_CTRL_MODE takes a bit mask and no pointer.
     unsafe {
         ffi::SSL_ctrl(

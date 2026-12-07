@@ -554,28 +554,6 @@ pub(crate) fn timeout_from_deadline(deadline: Option<Instant>) -> Result<Option<
     }
 }
 
-#[cfg(feature = "tls")]
-pub(crate) async fn wait_socket_ready(
-    fd: &OwnedFd,
-    writable: bool,
-    deadline: Option<Instant>,
-) -> Result<(), Errno> {
-    let timeout = timeout_from_deadline(deadline)?;
-    let fd = fd.as_raw_fd();
-    let (events, io_type) = if writable {
-        (libc::POLLOUT, IOType::WaitWritable)
-    } else {
-        (libc::POLLIN, IOType::WaitReadable)
-    };
-    UnitFuture::new(
-        opcode::PollAdd::new(Fd(fd), events as u32).build(),
-        fd,
-        timeout,
-        io_type,
-    )
-    .await
-}
-
 /// Connects a socket to a peer address with a deadline.
 ///
 /// Like [`connect`], but with an optional deadline. If the deadline has already

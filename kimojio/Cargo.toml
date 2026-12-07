@@ -58,6 +58,7 @@ rustdoc-args = ["--cfg", "docsrs"]
 
 [dev-dependencies]
 criterion.workspace = true
+foreign-types-shared.workspace = true
 tempfile.workspace = true
 
 [[bench]]

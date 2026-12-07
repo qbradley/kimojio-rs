@@ -1,18 +1,18 @@
 // Copyright (c) Microsoft Corporation.
 // Licensed under the MIT License.
 
-//! Runs the socket I/O for kTLS worker requests from the OpenSSL BIO.
+//! Completes socket requests from the kTLS OpenSSL BIO through io_uring.
 //!
-//! `KTlsStream` takes requests from the BIO and returns their results. This
-//! module submits those requests with `IOSQE_ASYNC` so io_uring workers can run
-//! the kernel's record encryption or decryption off the runtime thread.
-//! Requests use nonblocking socket I/O. On `EAGAIN`, they wait for socket
-//! readiness and retry with the same deadline.
+//! `KTlsStream` drives these requests during the handshake and in every
+//! offload mode. The socket is blocking, and SQEs leave `MSG_DONTWAIT` unset.
+//! io_uring can therefore handle readiness internally. The runtime waits
+//! only for the I/O completion, uses a linked timeout for the deadline, and
+//! returns any final I/O error, including `EAGAIN`. `IOSQE_ASYNC` only changes
+//! where io_uring starts the operation.
 //!
-//! Reads use `RECVMSG` because OpenSSL needs the record type as well as the
-//! plaintext. Linux supplies the type in `TLS_GET_RECORD_TYPE` ancillary data.
-//! Ordinary writes use `SEND`. Writes with an explicit record type use
-//! `SENDMSG` to pass `TLS_SET_RECORD_TYPE` to the kernel.
+//! Wire bytes use `RECV` and `SEND`. Offloaded reads use `RECVMSG` to collect
+//! `TLS_GET_RECORD_TYPE`. Offloaded writes use `SEND` for application data and
+//! `SENDMSG` with `TLS_SET_RECORD_TYPE` for typed records.
 //!
 //! Each boxed request keeps the socket open and owns all memory that the
 //! kernel can access. The ring holds the request until the operation completes,
@@ -33,7 +33,7 @@ use rustix::net::{RecvFlags, SendFlags};
 use rustix_uring::{opcode, squeue, types::Fd};
 
 use crate::io_type::IOType;
-use crate::operations::{timeout_from_deadline, wait_socket_ready};
+use crate::operations::timeout_from_deadline;
 use crate::ring_future::OwnedRequestFuture;
 use crate::{Errno, OwnedFd};
 
@@ -95,43 +95,43 @@ impl Message {
     }
 
     async fn run(
-        mut self: Box<Self>,
+        self: Box<Self>,
         deadline: Option<Instant>,
-    ) -> Result<(Box<Self>, Result<usize, Errno>), Errno> {
-        loop {
-            let timeout = timeout_from_deadline(deadline)?;
-            let operation = self.operation.as_ref().unwrap();
-            let io_type = match operation.payload {
-                Payload::Receive(_) => IOType::Recv,
-                Payload::Send(_) => IOType::Send,
-            };
-            let fd = operation.fd.as_raw_fd();
-            // SAFETY: prepare points the SQE at fields of this stable allocation
-            // or its owned byte buffer. The request keeps the fd open. SEND,
-            // SENDMSG and RECVMSG release those pointers by the operation CQE.
-            // Dropping Message only drops its fields and cannot re-enter the runtime.
-            let (result, message) = unsafe {
-                OwnedRequestFuture::new(self, fd, timeout, io_type, |message| {
-                    message.prepare().flags(squeue::Flags::ASYNC)
-                })
-            }
-            .await?;
-            self = message;
-            match result {
-                Err(Errno::AGAIN) => {
-                    let operation = self.operation.as_ref().unwrap();
-                    let writable = matches!(operation.payload, Payload::Send(_));
-                    wait_socket_ready(&operation.fd, writable, deadline).await?;
+        force_async: bool,
+    ) -> Result<(Box<Self>, usize), Errno> {
+        let timeout = timeout_from_deadline(deadline)?;
+        let operation = self.operation.as_ref().unwrap();
+        let io_type = match operation.payload {
+            Payload::Receive(_) => IOType::Recv,
+            Payload::Send(_) => IOType::Send,
+        };
+        let fd = operation.fd.as_raw_fd();
+        // SAFETY: prepare points the SQE at fields of this stable allocation
+        // or its owned byte buffer. The request keeps the fd open. The
+        // kernel releases these pointers by the operation CQE.
+        // Dropping Message cannot re-enter the runtime.
+        let (result, message) = unsafe {
+            OwnedRequestFuture::new(self, fd, timeout, io_type, |message| {
+                let entry = message.prepare();
+                if force_async {
+                    entry.flags(squeue::Flags::ASYNC)
+                } else {
+                    entry
                 }
-                result => return Ok((self, result)),
-            }
+            })
         }
+        .await?;
+        Ok((message, result?))
     }
 
     fn prepare(&mut self) -> squeue::Entry {
         let operation = self.operation.as_mut().unwrap();
         let fd = Fd(operation.fd.as_raw_fd());
         let (bytes, len, request_type) = match &mut operation.payload {
+            Payload::Receive(read) if !read.offloaded => {
+                return opcode::Recv::new(fd, read.buffer.as_mut_ptr(), read.max_len as u32)
+                    .build();
+            }
             Payload::Receive(read) => (read.buffer.as_mut_ptr(), read.max_len, None),
             Payload::Send(write) => (
                 write.bytes().as_ptr().cast_mut(),
@@ -171,6 +171,16 @@ impl Message {
     }
 
     fn read_record(&self, read: WorkerRead, len: usize) -> Result<ReceivedRecord, Errno> {
+        if !read.offloaded {
+            return match len {
+                0 => Ok(ReceivedRecord::Eof),
+                len if len <= read.max_len => Ok(ReceivedRecord::Wire {
+                    bytes: read.buffer,
+                    len,
+                }),
+                _ => Err(Errno::BADMSG),
+            };
+        }
         if len == 0 && self.header.msg_controllen == 0 && self.header.msg_flags.is_empty() {
             return Ok(ReceivedRecord::Eof);
         }
@@ -188,19 +198,28 @@ impl Message {
     }
 }
 
-#[derive(Default)]
-pub(crate) struct RequestSlot(Option<Box<Message>>);
+pub(crate) struct RequestSlot {
+    message: Option<Box<Message>>,
+    force_async: bool,
+}
 
 impl RequestSlot {
+    pub(crate) fn new(force_async: bool) -> Self {
+        Self {
+            message: None,
+            force_async,
+        }
+    }
+
     async fn run(
         &mut self,
         fd: Rc<OwnedFd>,
         payload: Payload,
         deadline: Option<Instant>,
-    ) -> Result<(Box<Message>, Result<usize, Errno>), Errno> {
-        let mut message = self.0.take().unwrap_or_else(Message::new);
+    ) -> Result<(Box<Message>, usize), Errno> {
+        let mut message = self.message.take().unwrap_or_else(Message::new);
         message.operation = Some(Operation { fd, payload });
-        message.run(deadline).await
+        message.run(deadline, self.force_async).await
     }
 
     pub(crate) async fn read(
@@ -212,12 +231,12 @@ impl RequestSlot {
         if read.buffer.len() < read.max_len {
             read.buffer.resize(read.max_len, 0);
         }
-        let (mut message, result) = self.run(fd, Payload::Receive(read), deadline).await?;
+        let (mut message, len) = self.run(fd, Payload::Receive(read), deadline).await?;
         let Payload::Receive(read) = message.operation.take().unwrap().payload else {
             unreachable!();
         };
-        let record = result.and_then(|len| message.read_record(read, len));
-        self.0 = Some(message);
+        let record = message.read_record(read, len);
+        self.message = Some(message);
         record
     }
 
@@ -226,12 +245,12 @@ impl RequestSlot {
         fd: Rc<OwnedFd>,
         write: WorkerWrite,
         deadline: Option<Instant>,
-    ) -> Result<(WorkerWrite, Result<usize, Errno>), Errno> {
-        let (mut message, result) = self.run(fd, Payload::Send(write), deadline).await?;
+    ) -> Result<(WorkerWrite, usize), Errno> {
+        let (mut message, len) = self.run(fd, Payload::Send(write), deadline).await?;
         let Payload::Send(write) = message.operation.take().unwrap().payload else {
             unreachable!();
         };
-        self.0 = Some(message);
-        Ok((write, result))
+        self.message = Some(message);
+        Ok((write, len))
     }
 }

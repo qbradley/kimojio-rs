@@ -34,8 +34,6 @@ pub enum IOType {
     Nop,
     NvmeCmd,
     Unknown,
-    WaitReadable,
-    WaitWritable,
 }
 
 impl Display for IOType {
@@ -67,8 +65,6 @@ impl Display for IOType {
             IOType::Nop => f.write_str("nop"),
             IOType::Timeout => f.write_str("timeout"),
             IOType::NvmeCmd => f.write_str("nvme_cmd"),
-            IOType::WaitReadable => f.write_str("wait_readable"),
-            IOType::WaitWritable => f.write_str("wait_writable"),
         }
     }
 }

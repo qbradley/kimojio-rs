@@ -1,6 +1,6 @@
 // Copyright (c) Microsoft Corporation.
 // Licensed under the MIT License.
-//! OpenSSL contexts for asynchronous kernel TLS over TCP.
+//! OpenSSL contexts for completion-driven TLS over TCP with optional kTLS.
 
 use std::time::Instant;
 
@@ -17,9 +17,8 @@ use crate::{Errno, OwnedFd};
 /// If OpenSSL cannot offload a direction with the negotiated parameters, that
 /// direction continues to use OpenSSL's userspace record layer.
 ///
-/// By default, the calling runtime thread runs offloaded record I/O in the kernel.
-/// The worker settings can free that thread to run other tasks, but dispatch
-/// adds overhead and can increase total CPU use.
+/// All socket reads and writes complete through io_uring. The worker settings
+/// change where io_uring starts the operation. They do not enable offload.
 pub struct KTlsContext {
     ssl: SslContext,
     async_read: bool,
@@ -36,19 +35,17 @@ impl KTlsContext {
         }
     }
 
-    /// Sends offloaded receives to io_uring kernel workers.
+    /// Starts receives on io_uring kernel workers, including during the handshake.
     ///
-    /// This setting uses `IOSQE_ASYNC` only when Linux handles receive offload.
-    /// The default is `false`.
+    /// The default is `false`, which leaves scheduling to io_uring.
     pub fn with_async_read(mut self, enabled: bool) -> Self {
         self.async_read = enabled;
         self
     }
 
-    /// Sends offloaded application writes to io_uring kernel workers.
+    /// Starts sends on io_uring kernel workers, including during the handshake.
     ///
-    /// This setting uses `IOSQE_ASYNC` only when Linux handles send offload.
-    /// The default is `false`.
+    /// The default is `false`, which leaves scheduling to io_uring.
     pub fn with_async_write(mut self, enabled: bool) -> Self {
         self.async_write = enabled;
         self
@@ -56,7 +53,7 @@ impl KTlsContext {
 
     /// Performs a TLS client handshake on a connected TCP socket.
     ///
-    /// Do not clear `O_NONBLOCK` through another descriptor for this socket.
+    /// Clears `O_NONBLOCK` on the socket. Do not set it through another descriptor.
     pub async fn client(
         &self,
         socket: OwnedFd,
@@ -67,7 +64,7 @@ impl KTlsContext {
 
     /// Performs a TLS server handshake on an accepted TCP socket.
     ///
-    /// Do not clear `O_NONBLOCK` through another descriptor for this socket.
+    /// Clears `O_NONBLOCK` on the socket. Do not set it through another descriptor.
     pub async fn server(
         &self,
         socket: OwnedFd,
@@ -90,9 +87,7 @@ impl KTlsContext {
             return Err(Errno::NOTSUP);
         }
         let ssl = Ssl::new(&self.ssl).map_err(as_openssl_error)?;
-        let tls =
-            TlsServer::from_worker_socket(ssl, socket, server, self.async_read, self.async_write)
-                .map_err(as_io_error)?;
-        KTlsStream::handshake(tls, server, deadline).await
+        let tls = TlsServer::from_completion_socket(ssl, socket, server).map_err(as_io_error)?;
+        KTlsStream::handshake(tls, server, deadline, self.async_read, self.async_write).await
     }
 }

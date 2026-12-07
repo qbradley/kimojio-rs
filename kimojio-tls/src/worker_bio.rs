@@ -1,27 +1,24 @@
 // Copyright (c) Microsoft Corporation.
 // Licensed under the MIT License.
 
-//! Bridges OpenSSL's synchronous BIO callbacks to the runtime's async kTLS I/O.
+//! Stages owned socket requests for OpenSSL's synchronous BIO callbacks.
 //!
-//! This BIO wraps OpenSSL's native socket BIO. It forwards socket controls,
-//! key installation, and reads that do not use workers. It sends directly with
-//! `MSG_NOSIGNAL` when a worker does not handle the write. Workers need both
-//! an enabled direction and active kTLS after the handshake.
-//! The OpenSSL adapter owns the C objects and limits callback buffers to each call.
+//! The completion socket stages every read and write, starting at the first
+//! handshake message. The native BIO still handles controls and key installation.
+//! The legacy socket API can instead transfer bytes directly, optionally staging
+//! offloaded I/O after the handshake.
 //!
 //! Each direction tracks one request from idle to requested, in flight, and
 //! complete. The callback asks OpenSSL to retry while the runtime performs the
 //! request. On retry, the BIO returns the result to OpenSSL. No callback buffer
 //! pointer leaves the BIO. A write moves its owned payload into the request.
 //! The BIO compares the returned bytes and record type before acknowledging
-//! the retry. For reads, it uses the kernel's record type to reconstruct the
-//! header that OpenSSL expects. Receive EOF ends worker reads without
-//! disabling writes.
+//! the retry. Reads return wire bytes as-is or reconstruct the header OpenSSL
+//! expects for offloaded plaintext. Receive EOF leaves writes available.
 //!
-//! Outgoing handshake records, including TLS 1.3 KeyUpdate, bypass the worker.
-//! OpenSSL can install new send keys as soon as the handshake write succeeds.
-//! The BIO aborts the connection rather than permit a key change to overtake
-//! a pending request in the same direction.
+//! In completion mode, a typed write, including TLS 1.3 KeyUpdate, succeeds
+//! only after the whole record completes. OpenSSL can then install new keys.
+//! The BIO aborts if key installation would overtake a pending request in that direction.
 
 #![deny(unsafe_code)]
 
@@ -42,8 +39,8 @@ const CLEAR_TX_CTRL: c_int = 75;
 const HEADER_LEN: usize = 5;
 const TAG_LEN: usize = 16;
 
-struct PlainRecord {
-    header: [u8; HEADER_LEN],
+struct ReadChunk {
+    header: Option<[u8; HEADER_LEN]>,
     bytes: Vec<u8>,
     len: usize,
 }
@@ -92,6 +89,7 @@ pub(super) enum WorkerDirections {
     Read,
     Write,
     Both,
+    Completion,
 }
 
 impl WorkerDirections {
@@ -113,8 +111,14 @@ enum Lifecycle {
 }
 
 enum Receive {
-    Active(Request<usize, ReadResult>),
+    Active(Request<ReadSpec, ReadResult>),
     Eof,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct ReadSpec {
+    pub(super) max_len: usize,
+    pub(super) offloaded: bool,
 }
 
 struct Worker<T> {
@@ -149,7 +153,7 @@ impl Workers {
             WorkerDirections::Neither => Self::Neither,
             WorkerDirections::Read => Self::Read(read),
             WorkerDirections::Write => Self::Write(write),
-            WorkerDirections::Both => Self::Both(read, write),
+            WorkerDirections::Both | WorkerDirections::Completion => Self::Both(read, write),
         }
     }
 
@@ -172,6 +176,7 @@ pub(super) struct WorkerBio {
     native: NativeBio,
     lifecycle: Cell<Lifecycle>,
     workers: Workers,
+    completion_only: bool,
     request_type: Cell<RequestType>,
 }
 
@@ -180,6 +185,7 @@ impl WorkerBio {
         Self {
             native,
             lifecycle: Cell::new(Lifecycle::Handshaking),
+            completion_only: matches!(directions, WorkerDirections::Completion),
             workers: Workers::new(directions),
             request_type: Cell::new(RequestType::ApplicationData),
         }
@@ -223,7 +229,7 @@ impl WorkerBio {
             .is_some_and(|worker| matches!(*worker.state.borrow(), Receive::Eof))
     }
 
-    pub(super) fn take_read(&self) -> Option<usize> {
+    pub(super) fn take_read(&self) -> Option<ReadSpec> {
         if self.is_aborted() {
             return None;
         }
@@ -231,11 +237,11 @@ impl WorkerBio {
         let Receive::Active(request) = &mut *state else {
             return None;
         };
-        let Request::Requested(length) = *request else {
+        let Request::Requested(spec) = *request else {
             return None;
         };
-        *request = Request::InFlight(length);
-        Some(length)
+        *request = Request::InFlight(spec);
+        Some(spec)
     }
 
     pub(super) fn take_read_buffer(&self) -> Vec<u8> {
@@ -252,11 +258,20 @@ impl WorkerBio {
         }
         if let Some(read) = self.workers.read() {
             let mut state = read.state.borrow_mut();
-            if let Receive::Active(Request::InFlight(length)) = *state
-                && !matches!(&result, Ok(ReceivedRecord::Record { bytes, len, .. }) if *len > length || *len > bytes.len())
-            {
-                *state = Receive::Active(Request::Complete(length, result));
-                return;
+            if let Receive::Active(Request::InFlight(spec)) = *state {
+                let valid = match &result {
+                    Ok(ReceivedRecord::Record { bytes, len, .. }) => {
+                        spec.offloaded && *len <= spec.max_len && *len <= bytes.len()
+                    }
+                    Ok(ReceivedRecord::Wire { bytes, len }) => {
+                        !spec.offloaded && *len != 0 && *len <= spec.max_len && *len <= bytes.len()
+                    }
+                    Ok(ReceivedRecord::Eof) | Err(_) => true,
+                };
+                if valid {
+                    *state = Receive::Active(Request::Complete(spec, result));
+                    return;
+                }
             }
         }
         self.abort();
@@ -309,36 +324,41 @@ impl WorkerBio {
     }
 
     fn use_read_worker(&self) -> bool {
-        self.workers.read().is_some_and(|worker| {
-            // A retry can enter OpenSSL's post-handshake state. Only a new
-            // read can choose between the worker and the native BIO.
-            !matches!(*worker.state.borrow(), Receive::Active(Request::Idle))
-                || (self.lifecycle.get() == Lifecycle::Ready && self.native.receive_offloaded())
-        })
+        self.completion_only
+            || self.workers.read().is_some_and(|worker| {
+                // A retry can enter OpenSSL's post-handshake state. Only a new
+                // read can choose between the worker and the native BIO.
+                !matches!(*worker.state.borrow(), Receive::Active(Request::Idle))
+                    || (self.lifecycle.get() == Lifecycle::Ready && self.native.receive_offloaded())
+            })
     }
 
     fn use_write_worker(&self) -> bool {
-        // OpenSSL can install TX keys as soon as it writes a KeyUpdate.
-        // Send handshake records directly so that the write is not deferred.
-        self.write_pending()
+        self.completion_only
+            || self.write_pending()
             || (self.workers.write().is_some()
                 && self.request_type.get() != RequestType::Explicit(RecordType::HANDSHAKE)
                 && self.lifecycle.get() == Lifecycle::Ready
                 && self.native.send_offloaded())
     }
 
-    fn read_record(&self, len: usize) -> Result<Option<PlainRecord>, Errno> {
+    fn read_record(&self, len: usize) -> Result<Option<ReadChunk>, Errno> {
         let mut state = self.workers.read().ok_or(Errno::INVAL)?.state.borrow_mut();
         let Receive::Active(read) = &mut *state else {
             return Ok(None);
         };
         match read {
             Request::Idle => {
-                // Match Linux ktls_read_record's space for header and tag.
-                if len < HEADER_LEN + TAG_LEN {
-                    return Err(Errno::INVAL);
-                }
-                *read = Request::Requested((len - HEADER_LEN - TAG_LEN).min(u16::MAX as usize));
+                let offloaded = !self.completion_only || self.native.receive_offloaded();
+                let max_len = if offloaded {
+                    // Match the native BIO's space for the TLS header and tag.
+                    len.checked_sub(HEADER_LEN + TAG_LEN)
+                        .ok_or(Errno::INVAL)?
+                        .min(u16::MAX as usize)
+                } else {
+                    len
+                };
+                *read = Request::Requested(ReadSpec { max_len, offloaded });
                 Err(Errno::AGAIN)
             }
             Request::Requested(_) | Request::InFlight(_) => Err(Errno::AGAIN),
@@ -346,31 +366,31 @@ impl WorkerBio {
                 let Request::Complete(_, result) = std::mem::replace(read, Request::Idle) else {
                     unreachable!()
                 };
-                let ReceivedRecord::Record {
-                    bytes,
-                    len: amount,
-                    record_type,
-                } = result?
-                else {
-                    *state = Receive::Eof;
-                    return Ok(None);
+                let chunk = match result? {
+                    ReceivedRecord::Eof => {
+                        *state = Receive::Eof;
+                        return Ok(None);
+                    }
+                    ReceivedRecord::Wire { bytes, len } => ReadChunk {
+                        header: None,
+                        bytes,
+                        len,
+                    },
+                    ReceivedRecord::Record {
+                        bytes,
+                        len,
+                        record_type,
+                    } => ReadChunk {
+                        header: Some([record_type.as_byte(), 3, 3, (len >> 8) as u8, len as u8]),
+                        bytes,
+                        len,
+                    },
                 };
-                if amount + HEADER_LEN > len {
+                if chunk.len + chunk.header.as_ref().map_or(0, |header| header.len()) > len {
                     self.abort();
                     return Err(Errno::INVAL);
                 }
-                let header = [
-                    record_type.as_byte(),
-                    3,
-                    3,
-                    (amount >> 8) as u8,
-                    amount as u8,
-                ];
-                Ok(Some(PlainRecord {
-                    header,
-                    bytes,
-                    len: amount,
-                }))
+                Ok(Some(chunk))
             }
         }
     }
@@ -483,7 +503,7 @@ mod tests {
             return Ok(0);
         };
         let (header, bytes) = output.split_at_mut(HEADER_LEN);
-        header.copy_from_slice(&record.header);
+        header.copy_from_slice(&record.header.unwrap());
         bytes[..record.len].copy_from_slice(&record.bytes[..record.len]);
         let len = record.len;
         state.recycle_read(record.bytes);
@@ -497,11 +517,15 @@ mod tests {
 
     impl Fixture {
         fn new() -> Self {
+            Self::with_directions(WorkerDirections::Both)
+        }
+
+        fn with_directions(directions: WorkerDirections) -> Self {
             let (socket, peer) = UnixStream::pair().unwrap();
             socket.set_nonblocking(true).unwrap();
             let context = SslContext::builder(SslMethod::tls()).unwrap().build();
             let ssl = Ssl::new(&context).unwrap();
-            let ssl = WorkerSsl::new(ssl, socket.into(), WorkerDirections::Both).unwrap();
+            let ssl = WorkerSsl::new(ssl, socket.into(), directions).unwrap();
             Self { ssl, _peer: peer }
         }
 
@@ -511,12 +535,36 @@ mod tests {
     }
 
     #[test]
+    fn completion_bio_acknowledges_key_update_only_after_the_typed_send() {
+        let fixture = Fixture::with_directions(WorkerDirections::Completion);
+        let handshake = RecordType::HANDSHAKE;
+        let key_update = [24, 0, 0, 1, 0];
+        fixture
+            .ssl
+            .test_ctrl(SET_TX_CTRL, handshake.as_byte().into());
+        assert_eq!(fixture.ssl.test_write(&key_update), -1);
+        let write = fixture.state().take_write().unwrap();
+        assert_eq!(write.request_type(), RequestType::Explicit(handshake));
+        assert_eq!(write.bytes(), &key_update);
+        assert_eq!(fixture.ssl.test_write(&key_update), -1);
+        fixture.state().finish_write(write, Ok(key_update.len()));
+        assert_eq!(
+            fixture.ssl.test_write(&key_update),
+            key_update.len() as c_int
+        );
+        assert!(matches!(
+            fixture.state().control(SET_KTLS, 1),
+            Control::Forward
+        ));
+    }
+
+    #[test]
     fn read_claim_is_unique_and_synthesizes_record_header() {
         let fixture = Fixture::new();
         let state = fixture.state();
         let mut output = [0; 128];
         assert_eq!(read_record(state, &mut output), Err(Errno::AGAIN));
-        assert_eq!(state.take_read(), Some(107));
+        assert_eq!(state.take_read().map(|spec| spec.max_len), Some(107));
         assert_eq!(state.take_read(), None);
         assert_eq!(read_record(state, &mut output), Err(Errno::AGAIN));
         let bytes = b"alert".to_vec();
@@ -531,7 +579,7 @@ mod tests {
         assert_eq!(read_record(state, &mut output), Ok(10));
         assert_eq!(&output[..10], b"\x15\x03\x03\x00\x05alert");
         assert_eq!(read_record(state, &mut output), Err(Errno::AGAIN));
-        assert_eq!(state.take_read(), Some(107));
+        assert_eq!(state.take_read().map(|spec| spec.max_len), Some(107));
         let reused = state.take_read_buffer();
         assert_eq!(reused.as_ptr(), allocation);
         state.finish_read(Ok(ReceivedRecord::Eof));
@@ -582,7 +630,7 @@ mod tests {
         assert_eq!(read_record(state, &mut [0; 20]), Err(Errno::INVAL));
         assert_eq!(state.take_read(), None);
         assert_eq!(read_record(state, &mut [0; 64]), Err(Errno::AGAIN));
-        assert_eq!(state.take_read(), Some(43));
+        assert_eq!(state.take_read().map(|spec| spec.max_len), Some(43));
         state.finish_read(Err(Errno::BADMSG));
         assert_eq!(read_record(state, &mut [0; 64]), Err(Errno::BADMSG));
         assert_eq!(read_record(state, &mut [0; 64]), Err(Errno::AGAIN));

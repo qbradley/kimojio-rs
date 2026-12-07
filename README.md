@@ -73,27 +73,21 @@ let offload = stream.ktls_offload();
 `KTlsContext::server` accepts an established TCP socket on the server side.
 `KTlsStream` implements `AsyncStreamRead`, `AsyncStreamWrite`, and `SplittableStream`.
 
+The handshake and record layer both submit socket I/O to io_uring. Kimojio
+resumes OpenSSL when the I/O completes. It does not submit readiness polls.
+`KTlsContext` clears `O_NONBLOCK` so io_uring can wait in the kernel. Set
+deadlines through the stream API, which uses linked io_uring timeouts.
+
 ### When to use kernel workers
 
-With software kTLS, Linux encrypts and decrypts records in the kernel. The
-calling runtime thread normally runs that work. Linux can also offload record
-crypto to a supported NIC. The worker settings change how Kimojio submits
-socket I/O. They do not enable kTLS or choose software versus NIC offload:
+`with_async_read(true)` and `with_async_write(true)` use `IOSQE_ASYNC` to
+start socket operations on io_uring workers. The default leaves scheduling to
+io_uring. For software kTLS, worker dispatch can take record crypto off the
+runtime thread at the cost of dispatch overhead.
 
-- `with_async_read(true)` sends offloaded receives to io_uring kernel workers.
-  The workers can decrypt incoming records instead of the calling thread.
-- `with_async_write(true)` sends offloaded writes to io_uring kernel workers.
-  The workers can encrypt outgoing application records instead of the calling thread.
-
-Workers can free the runtime thread to run other tasks. This path copies
-plaintext into or out of reusable buffers. If the socket is not ready, the
-runtime waits for readiness and resubmits the request. Measure throughput,
-latency, and CPU use with the worker settings on and off in your workload.
-
-If Linux or OpenSSL cannot offload a direction, OpenSSL processes those records
-in userspace and the corresponding setting has no effect. `ktls_offload()`
-reports which directions use kTLS. It does not report liveness or which CPU
-or device did the work.
+The settings apply during the handshake and when OpenSSL processes records in
+userspace. They do not enable kTLS or select NIC offload. `ktls_offload()`
+reports which directions use kTLS.
 
 Fallback applies to initial offload setup. A TLS 1.3 KeyUpdate on an offloaded
 connection requires OpenSSL and Linux to support replacing the installed key.
@@ -102,8 +96,8 @@ userspace. Some kernels can also mistake a fragment of another handshake
 message for a KeyUpdate. `TlsContext` keeps TLS 1.3 in userspace and avoids
 these kTLS limits.
 
-The socket BIO sends KeyUpdate records directly. The record reaches the socket
-before OpenSSL advances the transmit key.
+The socket BIO acknowledges a KeyUpdate write only after io_uring completes the
+whole record send. OpenSSL can then advance the transmit key.
 
 To require kernel offload in the TLS 1.3 tests, run:
 

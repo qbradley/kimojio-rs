@@ -46,16 +46,17 @@ impl RecordType {
     }
 }
 
-/// How the kernel assigns the record type for a plaintext send.
+/// How the socket interprets the send.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum RequestType {
-    /// Send application data without ancillary data.
+    /// Send application plaintext when transmit offload is active, or wire
+    /// bytes otherwise. Neither case needs ancillary data.
     ApplicationData,
     /// Set the record type with `TLS_SET_RECORD_TYPE`, even for application data.
     Explicit(RecordType),
 }
 
-/// An owned kTLS plaintext send requested by OpenSSL.
+/// An owned socket send requested by OpenSSL.
 pub struct WorkerWrite {
     bytes: Vec<u8>,
     request_type: RequestType,
@@ -71,15 +72,22 @@ impl WorkerWrite {
     }
 }
 
-/// A pending receive and the storage available for its plaintext.
+/// A pending socket receive and its owned buffer.
 pub struct WorkerRead {
     pub max_len: usize,
     pub buffer: Vec<u8>,
+    /// True if the receive must collect the kernel's TLS record type.
+    pub offloaded: bool,
 }
 
-/// Plaintext and its record type, or the end of the socket receive stream.
+/// The result of a socket receive.
 pub enum ReceivedRecord {
     Eof,
+    /// Contains `len` wire bytes followed by unused buffer space.
+    Wire {
+        bytes: Vec<u8>,
+        len: usize,
+    },
     /// Contains `len` bytes of plaintext followed by unused buffer space.
     Record {
         bytes: Vec<u8>,
@@ -560,15 +568,56 @@ impl TlsServer {
     /// Handshakes and unsupported directions use synchronous nonblocking I/O.
     /// Do not clear `O_NONBLOCK` through another descriptor for this socket.
     pub fn from_worker_socket(
-        mut ssl: Ssl,
+        ssl: Ssl,
         socket: OwnedFd,
         is_server: bool,
         read_worker: bool,
         write_worker: bool,
     ) -> Result<TlsServer, TlsServerError> {
+        Self::new_socket(
+            ssl,
+            socket,
+            is_server,
+            worker_bio::WorkerDirections::from_flags(read_worker, write_worker),
+        )
+    }
+
+    /// Creates a socket BIO whose reads and writes must be serviced by the caller.
+    ///
+    /// Service `WantRead` and `WantWrite` with the corresponding owned request,
+    /// starting with the handshake. The BIO performs socket controls, including
+    /// kTLS key setup, but does not transfer bytes itself. The socket is put in
+    /// blocking mode so completion-based I/O can wait in the kernel. Do not
+    /// change its status flags through another descriptor. On I/O failure, drop
+    /// the request's claim to abort the BIO and return the error to the caller.
+    pub fn from_completion_socket(
+        ssl: Ssl,
+        socket: OwnedFd,
+        is_server: bool,
+    ) -> Result<TlsServer, TlsServerError> {
+        Self::new_socket(
+            ssl,
+            socket,
+            is_server,
+            worker_bio::WorkerDirections::Completion,
+        )
+    }
+
+    fn new_socket(
+        mut ssl: Ssl,
+        socket: OwnedFd,
+        is_server: bool,
+        directions: worker_bio::WorkerDirections,
+    ) -> Result<TlsServer, TlsServerError> {
         let flags = rustix::fs::fcntl_getfl(&socket).map_err(TlsServerError::Errno)?;
-        rustix::fs::fcntl_setfl(&socket, flags | rustix::fs::OFlags::NONBLOCK)
-            .map_err(TlsServerError::Errno)?;
+        let mut new_flags = flags;
+        new_flags.set(
+            rustix::fs::OFlags::NONBLOCK,
+            !matches!(directions, worker_bio::WorkerDirections::Completion),
+        );
+        if flags != new_flags {
+            rustix::fs::fcntl_setfl(&socket, new_flags).map_err(TlsServerError::Errno)?;
+        }
 
         if is_server {
             ssl.set_accept_state();
@@ -577,11 +626,7 @@ impl TlsServer {
         }
         ssl_ffi::configure_socket(&mut ssl);
 
-        let bio = worker_bio::WorkerSsl::new(
-            ssl,
-            socket,
-            worker_bio::WorkerDirections::from_flags(read_worker, write_worker),
-        )?;
+        let bio = worker_bio::WorkerSsl::new(ssl, socket, directions)?;
         Ok(TlsServer {
             inner: Box::new(TlsServerInner {
                 transport: Transport::Socket(SocketBio {
@@ -634,13 +679,12 @@ macro_rules! impl_tls_server_methods {
                 self.inner.worker_directions()
             }
 
-            /// Claims a pending read and returns its maximum plaintext length and buffer.
-            /// Retry `EAGAIN` before completing the claim.
+            /// Claims a pending receive and returns its buffer and receive mode.
             pub fn take_worker_read(&self) -> Option<(WorkerRead, ReadClaim<'_>)> {
                 self.inner.take_worker_read()
             }
 
-            /// Claims a pending plaintext send. Send control records atomically.
+            /// Claims a pending socket send. Send typed records atomically.
             /// Return the original request with the result once the kernel no longer uses it.
             pub fn take_worker_write(&self) -> Option<(WorkerWrite, WriteClaim<'_>)> {
                 self.inner.take_worker_write()
@@ -707,6 +751,15 @@ impl_tls_server_methods!(TlsServer);
 impl_tls_server_methods!(TlsServerShared);
 
 impl TlsServerShared {
+    /// Returns the negotiated TLS version and cipher name.
+    pub fn negotiated_version_and_cipher(&self) -> (&'static str, Option<&'static str>) {
+        let ssl = self.inner.get_ssl();
+        (
+            ssl.version_str(),
+            ssl.current_cipher().map(|cipher| cipher.name()),
+        )
+    }
+
     /// Returns a copy of the negotiated ALPN protocol, if any.
     pub fn selected_alpn_protocol(&self) -> Option<Vec<u8>> {
         self.inner
@@ -726,11 +779,12 @@ impl TlsServerInner {
 
     fn take_worker_read(&self) -> Option<(WorkerRead, ReadClaim<'_>)> {
         let worker = self.worker()?;
-        let max_len = worker.take_read()?;
+        let read = worker.take_read()?;
         Some((
             WorkerRead {
-                max_len,
+                max_len: read.max_len,
                 buffer: worker.take_read_buffer(),
+                offloaded: read.offloaded,
             },
             WorkerCompletion {
                 owner: self,

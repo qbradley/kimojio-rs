@@ -454,6 +454,7 @@ name = "kimojio"
 version = "0.20.0"
 dependencies = [
  "criterion",
+ "foreign-types-shared",
  "futures",
  "impls",
  "intrusive-collections",

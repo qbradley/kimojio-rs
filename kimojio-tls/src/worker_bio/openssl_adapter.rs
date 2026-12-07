@@ -8,7 +8,7 @@
 use super::super::{
     RecordType, RequestType, TlsServerError, ffi, get_ssl_error, record_control::RecordControl,
 };
-use super::{Control, PlainRecord, WorkerBio, WorkerDirections};
+use super::{Control, ReadChunk, WorkerBio, WorkerDirections};
 use foreign_types_shared::ForeignType;
 use openssl::ssl::{Ssl, SslRef};
 use rustix::net::{SendFlags, Shutdown, send, shutdown};
@@ -347,15 +347,18 @@ unsafe extern "C" fn read(bio: *mut ffi::BIO, output: *mut c_char, len: c_int) -
         unsafe { std::slice::from_raw_parts_mut(output.cast::<MaybeUninit<u8>>(), len as usize) };
     if state.use_read_worker() {
         let result = state.read_record(output.len()).map(|record| {
-            let Some(PlainRecord { header, bytes, len }) = record else {
+            let Some(ReadChunk { header, bytes, len }) = record else {
                 return 0;
             };
-            let written = header.len() + len;
-            let (header_out, payload_out) = output[..written].split_at_mut(header.len());
-            header_out.write_copy_of_slice(&header);
-            payload_out.write_copy_of_slice(&bytes[..len]);
+            let offset = if let Some(header) = header {
+                output[..header.len()].write_copy_of_slice(&header);
+                header.len()
+            } else {
+                0
+            };
+            output[offset..offset + len].write_copy_of_slice(&bytes[..len]);
             state.recycle_read(bytes);
-            written
+            offset + len
         });
         return bio.0.result(result, RETRY_READ);
     }
