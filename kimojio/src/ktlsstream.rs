@@ -77,13 +77,15 @@ impl KTlsStream {
         tls: TlsServer,
         server: bool,
         deadline: Option<Instant>,
+        async_read: bool,
+        async_write: bool,
     ) -> Result<Self, Errno> {
         let io_fd = Rc::new(try_clone_owned_fd(tls.socket_bio_fd().ok_or(Errno::BADF)?)?);
         let (tls, _) = tls.split();
         let connection = Connection {
             socket: RefCell::new(Some(Socket { tls, io_fd })),
-            read_io: AsyncLock::default(),
-            write_io: AsyncLock::default(),
+            read_io: AsyncLock::new(ktls_io::RequestSlot::new(async_read)),
+            write_io: AsyncLock::new(ktls_io::RequestSlot::new(async_write)),
             write_shutdown: Cell::new(false),
         };
         connection
@@ -222,12 +224,46 @@ impl Connection {
         Ok(())
     }
 
+    async fn try_direct_write(
+        &self,
+        buffer: &[u8],
+        deadline: Option<Instant>,
+    ) -> Result<Option<usize>, Errno> {
+        let abort = scopeguard::guard((), |()| self.abort());
+        timeout_from_deadline(deadline)?;
+        let (tls, fd) = {
+            let socket = self.socket.borrow();
+            let socket = socket.as_ref().ok_or(Errno::PIPE)?;
+            (socket.tls.clone(), socket.io_fd.clone())
+        };
+        if !tls.ktls_offload().0 {
+            scopeguard::ScopeGuard::into_inner(abort);
+            return Ok(None);
+        }
+        let mut io = self.write_io.lock_with_deadline(deadline).await?;
+        let Some((write, claim)) = tls.try_take_direct_write(buffer) else {
+            scopeguard::ScopeGuard::into_inner(abort);
+            return Ok(None);
+        };
+        let (write, len) = io.write(fd, write, deadline).await?;
+        if len == 0 || len > write.bytes().len() || self.socket.borrow().is_none() {
+            return Err(Errno::PIPE);
+        }
+        claim.complete(write);
+        scopeguard::ScopeGuard::into_inner(abort);
+        Ok(Some(len))
+    }
+
     async fn write(&self, mut buffer: &[u8], deadline: Option<Instant>) -> Result<(), Errno> {
         if self.write_shutdown.get() {
             return Err(Errno::PIPE);
         }
         while !buffer.is_empty() {
-            let n = self.drive(deadline, |tls| tls.write(buffer)).await?;
+            let n = if let Some(n) = self.try_direct_write(buffer, deadline).await? {
+                n
+            } else {
+                self.drive(deadline, |tls| tls.write(buffer)).await?
+            };
             if n == 0 {
                 self.abort();
                 return Err(Errno::PIPE);
@@ -395,6 +431,13 @@ mod tests {
     }
 
     async fn pair(mode: CipherMode) -> (KTlsStream, KTlsStream) {
+        pair_with_dispatch(mode, None).await
+    }
+
+    async fn pair_with_dispatch(
+        mode: CipherMode,
+        dispatch: Option<(bool, bool)>,
+    ) -> (KTlsStream, KTlsStream) {
         let (cert, key) = new_self_signed_certificate(vec!["localhost".to_owned()]).unwrap();
         let mut client = SslContext::builder(SslMethod::tls_client()).unwrap();
         client.cert_store_mut().add_cert(cert.clone()).unwrap();
@@ -416,8 +459,15 @@ mod tests {
             context.set_min_proto_version(Some(version)).unwrap();
             context.set_max_proto_version(Some(version)).unwrap();
         }
-        let client = KTlsContext::from_openssl(client.build());
-        let server = KTlsContext::from_openssl(server.build());
+        let context = |ssl| {
+            let context = KTlsContext::from_openssl(ssl);
+            match dispatch {
+                Some((rx, tx)) => context.with_async_read(rx).with_async_write(tx),
+                None => context,
+            }
+        };
+        let client = context(client.build());
+        let server = context(server.build());
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let addr = listener.local_addr().unwrap();
         let listener: OwnedFd = listener.into();
@@ -436,15 +486,7 @@ mod tests {
             },
         );
         let submissions = take_io_submissions();
-        for entry in &submissions {
-            if is_opcode(entry, opcode::Recv::CODE)
-                || is_opcode(entry, opcode::RecvMsg::CODE)
-                || is_opcode(entry, opcode::Send::CODE)
-                || is_opcode(entry, opcode::SendMsg::CODE)
-            {
-                assert!(entry.contains("ASYNC"), "{entry}");
-            }
-        }
+        assert_dispatch(&submissions, dispatch.unwrap_or((true, true)));
         assert!(
             submissions
                 .iter()
@@ -633,18 +675,24 @@ mod tests {
         let server = std::thread::spawn(move || {
             let mut peer = SslStream::new(ssl, peer).unwrap();
             peer.accept().unwrap();
+            let mut first = vec![0; 1024 * 1024];
+            peer.read_exact(&mut first[..1])?;
             // SAFETY: the SSL is live and confined to this thread.
             // 1 requests a KeyUpdate in both directions.
             assert_eq!(unsafe { SSL_key_update(peer.ssl().as_ptr().cast(), 1) }, 1);
             peer.write_all(b"new key").unwrap();
+            peer.read_exact(&mut first[1..])?;
             let mut reply = [0];
-            peer.read_exact(&mut reply).map(|()| reply)
+            peer.read_exact(&mut reply)?;
+            let mut bulk = vec![0u8; 64 * 1024];
+            peer.read_exact(&mut bulk)?;
+            Ok::<_, std::io::Error>((first, reply, bulk))
         });
 
         let mut client = SslContext::builder(SslMethod::tls_client()).unwrap();
         client.cert_store_mut().add_cert(cert).unwrap();
         client.set_verify(SslVerifyMode::PEER);
-        let mut client = KTlsContext::from_openssl(client.build())
+        let client = KTlsContext::from_openssl(client.build())
             .client(socket.into(), deadline())
             .await
             .unwrap();
@@ -653,29 +701,62 @@ mod tests {
         if require_offload {
             assert_eq!(offload, KTlsOffload { tx: true, rx: true });
         }
+        {
+            let socket = client.connection().unwrap().socket.borrow();
+            let fd = socket.as_ref().unwrap().tls.socket_bio_fd().unwrap();
+            rustix::net::sockopt::set_socket_send_buffer_size(fd, 32 * 1024).unwrap();
+        }
+        let (mut reader, mut writer) = client.split().await.unwrap();
         ktls_io::SUBMISSIONS.replace(Some(Vec::new()));
         let mut data = [0; 7];
+        let first = vec![b'x'; 1024 * 1024];
+        let bulk: Vec<u8> = (0..64 * 1024).map(|i| (i % 251) as u8).collect();
         let result = async {
-            client.read(&mut data, deadline()).await?;
+            futures::try_join!(
+                writer.write(&first, deadline()),
+                reader.read(&mut data, deadline()),
+            )?;
             assert_eq!(&data, b"new key");
-            client.write(b"!", deadline()).await
+            writer.write(b"!", deadline()).await
         }
         .await;
         let submissions = take_io_submissions();
         if !require_offload && (offload.rx || offload.tx) && result == Err(Errno::PROTO) {
             // Older OpenSSL or Linux versions cannot replace an offloaded key.
-            drop(client);
+            drop(writer);
+            drop(reader);
             assert!(server.join().unwrap().is_err());
             return;
         }
         result.unwrap();
-        assert_eq!(server.join().unwrap().unwrap(), *b"!");
         assert_eq!(
             submissions
                 .iter()
                 .any(|entry| is_opcode(entry, opcode::SendMsg::CODE)),
             offload.tx
         );
+        {
+            let socket = reader.connection.socket.borrow();
+            let fd = socket.as_ref().unwrap().tls.socket_bio_fd().unwrap();
+            rustix::net::sockopt::set_socket_send_buffer_size(fd, 512 * 1024).unwrap();
+        }
+        ktls_io::SUBMISSIONS.replace(Some(Vec::new()));
+        writer.write(&bulk, deadline()).await.unwrap();
+        let bulk_submissions = take_io_submissions();
+        if offload.tx {
+            assert_eq!(
+                bulk_submissions
+                    .iter()
+                    .filter(|entry| is_opcode(entry, opcode::Send::CODE))
+                    .count(),
+                1,
+                "post-KeyUpdate bulk write should resume single direct SEND: {bulk_submissions:?}",
+            );
+        }
+        let (got_first, reply, got_bulk) = server.join().unwrap().unwrap();
+        assert_eq!(got_first, first);
+        assert_eq!(reply, *b"!");
+        assert_eq!(got_bulk, bulk);
     }
 
     #[crate::test]
@@ -755,34 +836,43 @@ mod tests {
     }
 
     #[crate::test]
-    async fn ktls_cancel_worker_write_under_backpressure_aborts_connection() {
-        let (mut client, mut server) = pair(CipherMode::AesGcm).await;
-        for (stream, send) in [(&client, true), (&server, false)] {
-            let socket = stream.connection().unwrap().socket.borrow();
-            let fd = socket.as_ref().unwrap().tls.socket_bio_fd().unwrap();
-            if send {
-                rustix::net::sockopt::set_socket_send_buffer_size(fd, 4096).unwrap();
-            } else {
-                rustix::net::sockopt::set_socket_recv_buffer_size(fd, 4096).unwrap();
+    async fn ktls_interrupted_worker_write_under_backpressure_aborts_connection() {
+        let bytes = vec![b'x'; 2 * 1024 * 1024];
+        for use_deadline in [false, true] {
+            let (mut client, mut server) = pair(CipherMode::AesGcm).await;
+            for (stream, send) in [(&client, true), (&server, false)] {
+                let socket = stream.connection().unwrap().socket.borrow();
+                let fd = socket.as_ref().unwrap().tls.socket_bio_fd().unwrap();
+                if send {
+                    rustix::net::sockopt::set_socket_send_buffer_size(fd, 4096).unwrap();
+                } else {
+                    rustix::net::sockopt::set_socket_recv_buffer_size(fd, 4096).unwrap();
+                }
             }
+            ktls_io::SUBMISSIONS.replace(Some(Vec::new()));
+            let grace = Duration::from_millis(100);
+            if use_deadline {
+                let limit = crate::clock_now() + grace;
+                assert!(matches!(
+                    client.write(&bytes, Some(limit)).await,
+                    Err(Errno::TIME | Errno::TIMEDOUT)
+                ));
+            } else {
+                let write = std::pin::pin!(client.write(&bytes, deadline()));
+                let wait = std::pin::pin!(crate::operations::sleep(grace));
+                assert!(matches!(
+                    futures::future::select(write, wait).await,
+                    futures::future::Either::Right(_)
+                ));
+            }
+            assert!(
+                take_io_submissions()
+                    .iter()
+                    .any(|entry| is_opcode(entry, opcode::Send::CODE))
+            );
+            assert_eq!(client.write(b"x", deadline()).await, Err(Errno::PIPE));
+            assert_peer_terminated(&mut server).await;
         }
-        ktls_io::SUBMISSIONS.replace(Some(Vec::new()));
-        {
-            let bytes = vec![b'x'; 2 * 1024 * 1024];
-            let write = std::pin::pin!(client.write(&bytes, deadline()));
-            let grace = std::pin::pin!(crate::operations::sleep(Duration::from_millis(100)));
-            assert!(matches!(
-                futures::future::select(write, grace).await,
-                futures::future::Either::Right(_)
-            ));
-        }
-        assert!(
-            take_io_submissions()
-                .iter()
-                .any(|entry| is_opcode(entry, opcode::Send::CODE))
-        );
-        assert_eq!(client.write(b"x", deadline()).await, Err(Errno::PIPE));
-        assert_peer_terminated(&mut server).await;
     }
 
     #[crate::test]
@@ -854,5 +944,99 @@ mod tests {
             .await;
             assert_eq!(result, Ok(Err(Errno::TIMEDOUT)));
         }
+    }
+
+    #[crate::test]
+    async fn ktls_direct_write_submits_single_256k_send() {
+        let (mut client, mut server) = pair(CipherMode::AesGcm).await;
+        let offload = client.ktls_offload();
+        if offload.tx {
+            let socket = client.connection().unwrap().socket.borrow();
+            let fd = socket.as_ref().unwrap().tls.socket_bio_fd().unwrap();
+            rustix::net::sockopt::set_socket_send_buffer_size(fd, 512 * 1024).unwrap();
+        }
+        let payload: Vec<u8> = (0..256 * 1024).map(|i| (i % 251) as u8).collect();
+        let mut received = vec![0u8; payload.len()];
+        ktls_io::SUBMISSIONS.replace(Some(Vec::new()));
+        futures::join!(
+            async {
+                client.write(&payload, deadline()).await.unwrap();
+            },
+            async {
+                server.read(&mut received, deadline()).await.unwrap();
+            },
+        );
+        assert_eq!(received, payload);
+        let submissions = take_io_submissions();
+        let send_count = submissions
+            .iter()
+            .filter(|entry| is_opcode(entry, opcode::Send::CODE))
+            .count();
+        if offload.tx {
+            assert_eq!(
+                send_count, 1,
+                "256 KiB kTLS write should submit one SEND SQE, got {send_count}",
+            );
+        } else {
+            assert!(send_count >= 16);
+        }
+    }
+
+    #[crate::test]
+    async fn ktls_expired_write_deadline_aborts_both_halves() {
+        let (client, mut server) = pair(CipherMode::AesGcm).await;
+        let (mut reader, mut writer) = client.split().await.unwrap();
+        let expired = crate::clock_now() - Duration::from_secs(1);
+        assert_eq!(
+            writer.write(b"x", Some(expired)).await,
+            Err(Errno::TIMEDOUT)
+        );
+        assert_eq!(
+            reader.try_read(&mut [0], deadline()).await,
+            Err(Errno::PIPE)
+        );
+        assert_peer_terminated(&mut server).await;
+    }
+
+    #[crate::test]
+    async fn ktls_async_read_and_write_modes() {
+        for dispatch in [(false, false), (true, false), (false, true), (true, true)] {
+            let (mut client, mut server) =
+                pair_with_dispatch(CipherMode::AesGcm, Some(dispatch)).await;
+            ktls_io::SUBMISSIONS.replace(Some(Vec::new()));
+            let payload: Vec<u8> = (0..64 * 1024).map(|i| (i % 251) as u8).collect();
+            let mut got = vec![0u8; payload.len()];
+            let mut reply = [0u8; 64];
+            futures::join!(
+                async {
+                    client.write(&payload, deadline()).await.unwrap();
+                    client.read(&mut reply, deadline()).await.unwrap();
+                },
+                async {
+                    server.read(&mut got, deadline()).await.unwrap();
+                    server.write(&got[..64], deadline()).await.unwrap();
+                },
+            );
+            assert_eq!(got, payload);
+            assert_eq!(&reply, &payload[..64]);
+            assert_dispatch(&take_io_submissions(), dispatch);
+        }
+    }
+
+    fn assert_dispatch(submissions: &[String], (rx, tx): (bool, bool)) {
+        let mut saw_read = false;
+        let mut saw_write = false;
+        for entry in submissions {
+            if is_opcode(entry, opcode::Recv::CODE) || is_opcode(entry, opcode::RecvMsg::CODE) {
+                saw_read = true;
+                assert_eq!(entry.contains("ASYNC"), rx, "{entry}");
+            } else if is_opcode(entry, opcode::Send::CODE)
+                || is_opcode(entry, opcode::SendMsg::CODE)
+            {
+                saw_write = true;
+                assert_eq!(entry.contains("ASYNC"), tx, "{entry}");
+            }
+        }
+        assert!(saw_read && saw_write);
     }
 }

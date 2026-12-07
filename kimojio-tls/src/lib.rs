@@ -99,6 +99,9 @@ pub enum ReceivedRecord {
 type FinishWorker<T> = fn(&TlsServerInner, T);
 type ReadClaim<'a> = WorkerCompletion<'a, ReceivedRecord>;
 type WriteClaim<'a> = WorkerCompletion<'a, (WorkerWrite, usize)>;
+type DirectWriteClaim<'a> = WorkerCompletion<'a, WorkerWrite>;
+
+const DIRECT_WRITE_MAX_LEN: usize = 256 * 1024;
 
 /// A claim on one worker request. Dropping it without a result aborts its socket.
 #[must_use]
@@ -632,6 +635,18 @@ macro_rules! impl_tls_server_methods {
                 self.inner.take_worker_write()
             }
 
+            /// Stages up to 256 KiB of application plaintext for a direct kernel
+            /// TLS `SEND` when transmit offload is active and OpenSSL has no
+            /// pending handshake, key update, shutdown, or control record work.
+            ///
+            /// Return the request to the claim once the kernel no longer uses it.
+            pub fn try_take_direct_write(
+                &self,
+                buffer: &[u8],
+            ) -> Option<(WorkerWrite, DirectWriteClaim<'_>)> {
+                self.inner.try_take_direct_write(buffer)
+            }
+
             /// Disables socket TLS I/O and shuts down both directions.
             /// The descriptor stays owned until the TLS handle is released.
             pub fn abort_socket(&self) {
@@ -743,6 +758,35 @@ impl TlsServerInner {
 
     fn finish_worker_write(&self, (request, result): (WorkerWrite, usize)) {
         self.worker().unwrap().finish_write(request, result);
+    }
+
+    fn try_take_direct_write(&self, buffer: &[u8]) -> Option<(WorkerWrite, DirectWriteClaim<'_>)> {
+        let Transport::Socket(socket) = &self.transport else {
+            return None;
+        };
+        if buffer.is_empty()
+            || socket
+                .write
+                .borrow()
+                .as_ref()
+                .is_some_and(|write| write.pending != 0)
+            || !self.can_direct_ktls_write()
+        {
+            return None;
+        }
+        let len = buffer.len().min(DIRECT_WRITE_MAX_LEN);
+        let request = socket.bio.state().try_begin_direct_write(&buffer[..len])?;
+        Some((
+            request,
+            WorkerCompletion {
+                owner: self,
+                finish: Some(Self::finish_direct_write),
+            },
+        ))
+    }
+
+    fn finish_direct_write(&self, request: WorkerWrite) {
+        self.worker().unwrap().finish_direct_write(request);
     }
 
     fn abort_socket(&self) {

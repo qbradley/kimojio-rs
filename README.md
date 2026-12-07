@@ -71,11 +71,18 @@ let offload = stream.ktls_offload();
 `KTlsContext::server` accepts an established TCP socket on the server side.
 `KTlsStream` implements `AsyncStreamRead`, `AsyncStreamWrite`, and `SplittableStream`.
 
-The handshake and record layer submit socket I/O with `IOSQE_ASYNC` so
-operations start on io_uring workers. Kimojio resumes OpenSSL on completion
-and does not submit readiness polls. `KTlsContext` clears `O_NONBLOCK` so
-io_uring can wait in the kernel. Deadlines use linked io_uring timeouts.
-Dropping a pending I/O future aborts both halves of the connection.
+The handshake and record layer submit socket I/O through io_uring with
+`IOSQE_ASYNC` enabled by default so encryption and decryption can run on
+io_uring workers. Use `KTlsContext::with_async_read` and
+`KTlsContext::with_async_write` to configure either direction independently.
+When transmit offload is active and no TLS control work is pending,
+`KTlsStream::write` sends up to 256 KiB of application plaintext per SQE.
+Linux splits the data into TLS records. OpenSSL still handles control
+records and writes that cannot use this path.
+
+`KTlsContext` clears `O_NONBLOCK` so io_uring can wait in the kernel.
+Deadlines use linked io_uring timeouts. Dropping a pending I/O future aborts
+both halves of the connection.
 
 OpenSSL handles record crypto in any direction Linux does not offload.
 The BIO uses the same completion path in either case. `ktls_offload()`

@@ -7,8 +7,8 @@
 //! offload mode. The socket is blocking, and SQEs leave `MSG_DONTWAIT` unset.
 //! io_uring can therefore handle readiness internally. The runtime waits
 //! only for the I/O completion, uses a linked timeout for the deadline, and
-//! returns any final I/O error, including `EAGAIN`. `IOSQE_ASYNC` starts each
-//! operation on an io_uring worker.
+//! returns any final I/O error, including `EAGAIN`. `IOSQE_ASYNC` only changes
+//! where io_uring starts the operation.
 //!
 //! Wire bytes use `RECV` and `SEND`. Offloaded reads use `RECVMSG` to collect
 //! `TLS_GET_RECORD_TYPE`. Offloaded writes use `SEND` for application data and
@@ -94,7 +94,11 @@ impl Message {
         })
     }
 
-    async fn run(self: Box<Self>, deadline: Option<Instant>) -> Result<(Box<Self>, usize), Errno> {
+    async fn run(
+        self: Box<Self>,
+        deadline: Option<Instant>,
+        flags: squeue::Flags,
+    ) -> Result<(Box<Self>, usize), Errno> {
         let timeout = timeout_from_deadline(deadline)?;
         let operation = self.operation.as_ref().unwrap();
         let io_type = match operation.payload {
@@ -108,7 +112,7 @@ impl Message {
         // Dropping Message cannot re-enter the runtime.
         let (result, message) = unsafe {
             OwnedRequestFuture::new(self, fd, timeout, io_type, |message| {
-                message.prepare().flags(squeue::Flags::ASYNC)
+                message.prepare().flags(flags)
             })
         }
         .await?;
@@ -189,19 +193,32 @@ impl Message {
     }
 }
 
-#[derive(Default)]
-pub(crate) struct RequestSlot(Option<Box<Message>>);
+pub(crate) struct RequestSlot {
+    message: Option<Box<Message>>,
+    flags: squeue::Flags,
+}
 
 impl RequestSlot {
+    pub(crate) fn new(force_async: bool) -> Self {
+        Self {
+            message: None,
+            flags: if force_async {
+                squeue::Flags::ASYNC
+            } else {
+                squeue::Flags::empty()
+            },
+        }
+    }
+
     async fn run(
         &mut self,
         fd: Rc<OwnedFd>,
         payload: Payload,
         deadline: Option<Instant>,
     ) -> Result<(Box<Message>, usize), Errno> {
-        let mut message = self.0.take().unwrap_or_else(Message::new);
+        let mut message = self.message.take().unwrap_or_else(Message::new);
         message.operation = Some(Operation { fd, payload });
-        message.run(deadline).await
+        message.run(deadline, self.flags).await
     }
 
     pub(crate) async fn read(
@@ -218,7 +235,7 @@ impl RequestSlot {
             unreachable!();
         };
         let record = message.read_record(read, len);
-        self.0 = Some(message);
+        self.message = Some(message);
         record
     }
 
@@ -232,7 +249,7 @@ impl RequestSlot {
         let Payload::Send(write) = message.operation.take().unwrap().payload else {
             unreachable!();
         };
-        self.0 = Some(message);
+        self.message = Some(message);
         Ok((write, len))
     }
 }

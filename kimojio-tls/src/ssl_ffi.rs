@@ -13,7 +13,10 @@ use std::ptr::null_mut;
 
 unsafe extern "C" {
     fn SSL_set_options(ssl: *mut ffi::SSL, options: u64) -> u64;
+    fn SSL_get_key_update_type(ssl: *const ffi::SSL) -> c_int;
 }
+
+const SSL_KEY_UPDATE_NONE: c_int = -1;
 
 pub(super) fn configure_socket(ssl: &mut SslRef) {
     const SSL_OP_ENABLE_KTLS: u64 = 1 << 3;
@@ -102,6 +105,16 @@ impl TlsServerInner {
         // SAFETY: the paired memory BIO copies the input and does not retain
         // caller storage. The TLS handle drives this SSL on one thread.
         unsafe { write(ssl, buffer) }
+    }
+
+    pub(super) fn can_direct_ktls_write(&self) -> bool {
+        let ssl = self.get_ssl();
+        ssl.is_init_finished()
+            // SAFETY: this SSL is live and driven on one thread.
+            && unsafe {
+                (ffi::SSL_get_shutdown(ssl.as_ptr()) & ffi::SSL_SENT_SHUTDOWN) == 0
+                    && SSL_get_key_update_type(ssl.as_ptr()) == SSL_KEY_UPDATE_NONE
+            }
     }
 }
 

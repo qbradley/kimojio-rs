@@ -109,6 +109,7 @@ impl<T> Worker<T> {
 pub(super) struct WorkerBio {
     native: NativeBio,
     aborted: Cell<bool>,
+    direct_write_in_flight: Cell<bool>,
     read: Worker<Receive>,
     write: Worker<WriteRequest>,
     request_type: Cell<RequestType>,
@@ -119,6 +120,7 @@ impl WorkerBio {
         Self {
             native,
             aborted: Cell::new(false),
+            direct_write_in_flight: Cell::new(false),
             read: Worker::new(Receive::Active(Request::Idle)),
             write: Worker::new(Request::Idle),
             request_type: Cell::new(RequestType::ApplicationData),
@@ -223,6 +225,35 @@ impl WorkerBio {
             *write = Request::Complete(request, amount);
         } else {
             self.abort();
+        }
+    }
+
+    pub(super) fn try_begin_direct_write(&self, input: &[u8]) -> Option<WorkerWrite> {
+        if self.is_aborted()
+            || self.direct_write_in_flight.get()
+            || self.write_pending()
+            || self.request_type.get() != RequestType::ApplicationData
+            || !self.native.send_offloaded()
+        {
+            return None;
+        }
+        self.direct_write_in_flight.set(true);
+        let mut bytes = self.write.spare.take();
+        bytes.clear();
+        bytes.extend_from_slice(input);
+        Some(WorkerWrite {
+            bytes,
+            request_type: RequestType::ApplicationData,
+        })
+    }
+
+    pub(super) fn finish_direct_write(&self, request: WorkerWrite) {
+        if !self.direct_write_in_flight.replace(false) {
+            self.abort();
+            return;
+        }
+        if !self.is_aborted() {
+            self.write.spare.set(request.bytes);
         }
     }
 
@@ -340,7 +371,7 @@ impl WorkerBio {
         }
         if command == SET_KTLS {
             let pending = if num != 0 {
-                self.write_pending()
+                self.write_pending() || self.direct_write_in_flight.get()
             } else {
                 self.read_pending()
             };
@@ -691,5 +722,59 @@ mod tests {
                 assert!(state.is_aborted());
             }
         }
+    }
+
+    #[test]
+    fn direct_write_blocks_rekey_and_recycles_buffer() {
+        let fixture = Fixture::new();
+        let state = fixture.state();
+        assert!(state.try_begin_direct_write(b"plain").is_none());
+
+        state.direct_write_in_flight.set(true);
+        assert!(matches!(
+            state.control(SET_KTLS, 1),
+            Control::Reject(Errno::INVAL)
+        ));
+        assert!(state.is_aborted());
+
+        let fixture = Fixture::new();
+        let state = fixture.state();
+        state.direct_write_in_flight.set(true);
+        let buf = vec![7u8; 64];
+        let ptr = buf.as_ptr();
+        state.finish_direct_write(WorkerWrite {
+            bytes: buf,
+            request_type: RequestType::ApplicationData,
+        });
+        assert!(!state.is_aborted());
+        assert!(!state.direct_write_in_flight.get());
+        assert!(matches!(state.control(SET_KTLS, 1), Control::Forward));
+        let reused = state.write.spare.take();
+        assert_eq!(reused.as_ptr(), ptr);
+    }
+
+    #[test]
+    fn typed_write_keeps_its_request_while_direct_send_completes() {
+        let fixture = Fixture::new();
+        let state = fixture.state();
+        state.direct_write_in_flight.set(true);
+        fixture.ssl.test_ctrl(SET_TX_CTRL, 21);
+        assert_eq!(state.write_record(&[2, 0]), Err(Errno::AGAIN));
+
+        state.finish_direct_write(WorkerWrite {
+            bytes: b"earlier data".to_vec(),
+            request_type: RequestType::ApplicationData,
+        });
+        let alert = state.take_write().unwrap();
+        assert_eq!(
+            alert.request_type(),
+            RequestType::Explicit(RecordType::ALERT)
+        );
+        assert_eq!(alert.bytes(), &[2, 0]);
+        assert!(state.write_pending());
+        state.finish_write(alert, 2);
+        assert_eq!(state.write_record(&[2, 0]), Ok(2));
+        assert!(!state.write_pending());
+        assert_eq!(state.request_type.get(), RequestType::ApplicationData);
     }
 }
