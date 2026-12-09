@@ -15,5 +15,8 @@ openssl.workspace = true
 openssl-sys.workspace = true
 rustix-uring.workspace = true
 
+[features]
+bio-capacity = []
+
 [dev-dependencies]
 static_assertions.workspace = true

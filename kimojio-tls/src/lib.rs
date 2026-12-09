@@ -371,6 +371,36 @@ pub fn get_min_proto_version(ctx: &SslContextRef) -> i32 {
 }
 
 impl TlsServer {
+    /// Generates a TLS close-notify without waiting for the peer's close-notify.
+    ///
+    /// Flush the output BIO after success. On `WantWrite`, flush it and retry.
+    pub fn send_close_notify(&mut self) -> Response {
+        self.inner.shutdown(false)
+    }
+
+    /// Ciphertext and buffered plaintext available to the next SSL read.
+    #[cfg(feature = "bio-capacity")]
+    pub fn buffered_read_len(&self) -> usize {
+        const BIO_CTRL_PENDING: c_int = 10;
+        let ssl = self.inner.ssl.as_ptr();
+        // The SSL end of the BIO pair receives ciphertext from the application BIO.
+        unsafe {
+            let bio = ffi::SSL_get_rbio(ssl);
+            ffi::BIO_ctrl(bio, BIO_CTRL_PENDING, 0, null_mut()).max(0) as usize
+                + ffi::SSL_pending(ssl).max(0) as usize
+        }
+    }
+
+    /// Space for ciphertext in the SSL end of the BIO pair.
+    #[cfg(feature = "bio-capacity")]
+    pub fn buffered_write_capacity(&self) -> usize {
+        const BIO_C_GET_WRITE_GUARANTEE: c_int = 140;
+        unsafe {
+            let bio = ffi::SSL_get_wbio(self.inner.ssl.as_ptr());
+            ffi::BIO_ctrl(bio, BIO_C_GET_WRITE_GUARANTEE, 0, null_mut()).max(0) as usize
+        }
+    }
+
     /// Creates a TLS handle from an owned OpenSSL `Ssl`.
     pub fn from_ssl(
         mut ssl: Ssl,
@@ -441,7 +471,7 @@ macro_rules! impl_tls_server_methods {
             }
 
             pub fn shutdown(&mut self) -> Response {
-                self.inner.shutdown()
+                self.inner.shutdown(true)
             }
 
             pub fn read(&mut self, buffer: &mut [u8]) -> Response {
@@ -504,11 +534,13 @@ impl TlsServerInner {
         &self.ssl
     }
 
-    fn shutdown(&self) -> Response {
+    fn shutdown(&self, wait_for_peer: bool) -> Response {
         let ssl = self.ssl.as_ptr();
         let result = unsafe { ffi::SSL_shutdown(ssl) };
-        if result == 0 {
+        if result == 0 && wait_for_peer {
             Response::WantWrite
+        } else if result == 0 {
+            Response::Success(0)
         } else {
             handle_io_failure(ssl, result)
         }

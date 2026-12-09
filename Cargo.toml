@@ -34,6 +34,7 @@ libc = "0.2"
 openssl = "0.10"
 openssl-sys = "0.9"
 pin-project-lite = "0.2"
+rayon = "1.11"
 roaring = "0.11"
 rustix = { version = "1", features = [
     "event",

@@ -544,7 +544,7 @@ pub async fn connect(fd: &impl AsFd, addr: &SocketAddr) -> Result<(), Errno> {
     connect_with_timeout(fd, addr, None).await
 }
 
-fn timeout_from_deadline(deadline: Option<Instant>) -> Result<Option<Duration>, Errno> {
+pub(crate) fn timeout_from_deadline(deadline: Option<Instant>) -> Result<Option<Duration>, Errno> {
     match deadline {
         Some(deadline) => deadline
             .checked_duration_since(crate::clock_now())

@@ -52,6 +52,12 @@ async fn main() -> Result<(), Errno> {
 }
 ```
 
+## TLS record offload
+
+The optional `tls-offload` feature lets `TlsCryptoPool` run TLS record
+processing on Rayon workers. Ordinary TLS streams do not use the pool.
+See the [TLS module documentation](kimojio/src/tlsstream.rs) for the API overview.
+
 ## Contributing
 
 Please see [CONTRIBUTING.md](CONTRIBUTING.md) for more information on how to contribute to this project.

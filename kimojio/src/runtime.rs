@@ -16,6 +16,9 @@ use crate::{
     tracing::Events,
 };
 
+#[cfg(feature = "tls-offload")]
+pub(crate) mod cohort;
+
 fn poll_task(task: Rc<Task>, mut task_state: TaskStateCellRef<'_>) -> TaskStateCellRef<'_> {
     if task.get_state() == TaskReadyState::Complete {
         // A running task could get "woken" while running, and then complete without
@@ -424,7 +427,20 @@ impl Runtime {
 
             #[cfg(feature = "virtual-clock")]
             let mut polled_any = false;
-            while let Some(task) = task_state.get_ready() {
+            loop {
+                #[cfg(feature = "tls-offload")]
+                if !task_state.cohort_jobs.is_empty()
+                    && task_state.ready_task_list_io.is_empty()
+                    && task_state.keep_running
+                    && !(self.exit_behavior == ExitBehavior::WhenMainTaskCompletes
+                        && task.get_state() == TaskReadyState::Complete)
+                {
+                    task_state = cohort::dispatch(task_state);
+                }
+
+                let Some(task) = task_state.get_ready() else {
+                    break;
+                };
                 task_state = poll_task(task, task_state);
                 #[cfg(feature = "virtual-clock")]
                 {

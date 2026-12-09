@@ -370,6 +370,16 @@ impl Ring {
         self.0.completion().len()
     }
 
+    #[cfg(feature = "tls-offload")]
+    fn has_work_to_service(&mut self) -> bool {
+        let submission = self.0.submission();
+        if !submission.is_empty() || submission.cq_overflow() {
+            return true;
+        }
+        drop(submission);
+        self.get_completion_count() != 0
+    }
+
     #[inline(always)]
     pub fn get_next_cqe(&mut self) -> Option<CQE> {
         self.0.completion().next()
@@ -507,6 +517,9 @@ pub struct TaskState {
     // A list of Ready tasks that would like to run with CPU priority
     pub ready_task_list_cpu: VecDeque<Rc<Task>>,
 
+    #[cfg(feature = "tls-offload")]
+    pub(crate) cohort_jobs: crate::runtime::cohort::CohortJobs,
+
     pub(crate) completion_pool: VecDeque<Rc<Completion>>,
 
     // All tasks
@@ -556,6 +569,8 @@ impl TaskState {
             fill_ready_task_list_io: VecDeque::new(),
             ready_task_list_io: VecDeque::new(),
             ready_task_list_cpu: VecDeque::new(),
+            #[cfg(feature = "tls-offload")]
+            cohort_jobs: Default::default(),
             completion_pool: VecDeque::new(),
             tasks: HandleTable::new(),
             completed_tasks: VecDeque::new(),
@@ -654,6 +669,13 @@ impl TaskState {
         !self.fill_ready_task_list_io.is_empty()
             | !self.ready_task_list_io.is_empty()
             | !self.ready_task_list_cpu.is_empty()
+    }
+
+    #[cfg(feature = "tls-offload")]
+    pub(crate) fn has_io_to_service(&mut self) -> bool {
+        self.ring.has_work_to_service()
+            || self.ring_poll.has_work_to_service()
+            || self.stats.in_flight_io_poll.get() != 0
     }
 
     /// Trigger a shutdown of the uringruntime instance actively running on

@@ -1,13 +1,26 @@
 // Copyright (c) Microsoft Corporation.
 // Licensed under the MIT License.
-//! TlsStream brings together uringtls library and an
-//! asynchronous stream to implement TLS over the stream.
+//! Asynchronous TLS over a connected socket.
 //!
-//! `TlsStream::server` creates a TLS "server" socket.
-//! `TlsStream::client` creates a TLS "client" socket.
+//! [`TlsContext`](crate::tlscontext::TlsContext) performs client and server
+//! handshakes and returns a [`TlsStream`]. The stream implements
+//! [`AsyncStreamRead`] and [`AsyncStreamWrite`]. [`SplittableStream::split`]
+//! separates it into a reader and a writer for use in separate tasks.
 //!
-//! TODO: implement client authentication
+//! # Optional record offload
 //!
+//! The `tls-rayon` feature adds `TlsCryptoPool`. Without an explicit pool call,
+//! TLS operations stay on the Kimojio thread.
+//!
+//! - `TlsCryptoPool::read` and `TlsCryptoPool::write` accept an unsplit stream
+//!   and an owned buffer. The pool can offload record processing in either direction.
+//! - `TlsCryptoPool::split` returns standard asynchronous read and write halves.
+//!   Reads stay on the Kimojio thread. The writer uses the pool's write policy.
+//!   Use `write_owned` on the write half to avoid copying borrowed plaintext.
+//!
+//! Offload does not change how you establish a TLS connection. Each connection
+//! has one OpenSSL state. The read and write halves do not use it at the same time.
+
 use crate::tlscontext::as_io_error;
 use crate::{
     AsyncLock, AsyncStreamRead, AsyncStreamWrite, CanceledError, Errno, OwnedFd, SplittableStream,
@@ -20,9 +33,16 @@ use std::io::IoSlice;
 use std::rc::Rc;
 use std::time::Instant;
 
+#[cfg(feature = "tls-offload")]
+mod crypto;
+#[cfg(feature = "tls-offload")]
+pub use crypto::{TlsCryptoPool, TlsOffloadPolicy, TlsOffloadReadStream, TlsOffloadWriteStream};
+
 pub struct TlsStream {
     ssl: TlsServer,
     socket: Option<OwnedFd>,
+    #[cfg(feature = "tls-offload")]
+    crypto_eventfd: Option<OwnedFd>,
 }
 
 trait SocketPair {
@@ -130,7 +150,12 @@ impl TlsStream {
     /// Creates an instance of TlsStream.
     pub fn new_tlsstream(ssl: TlsServer, socket: OwnedFd) -> TlsStream {
         let socket = Some(socket);
-        TlsStream { ssl, socket }
+        TlsStream {
+            ssl,
+            socket,
+            #[cfg(feature = "tls-offload")]
+            crypto_eventfd: None,
+        }
     }
 
     /// Performs the client side of TLS handshake.
