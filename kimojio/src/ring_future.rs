@@ -23,7 +23,9 @@ use crate::io_type::IOType;
 use crate::operations::IsIoPoll;
 use crate::runtime::submit_and_complete_io;
 use crate::tracing::Events;
-use crate::{CompletionResources, CompletionState, Errno, MutInPlaceCell};
+use crate::{
+    BufferResult, CompletionBuffer, CompletionResources, CompletionState, Errno, MutInPlaceCell,
+};
 pub use rustix::fd::OwnedFd;
 
 use crate::Completion;
@@ -57,6 +59,8 @@ pub trait MakeResult<T: Unpin>: Unpin {
 
 pub struct RingFuture<'a, T: Unpin, C: MakeResult<T>> {
     handle: Option<Rc<Completion>>,
+    #[cfg(feature = "fault_injection")]
+    buffer_fault: Option<Errno>,
     _marker: std::marker::PhantomData<(&'a (), T, C)>,
 }
 
@@ -85,7 +89,24 @@ impl<'a, T: Unpin, C: MakeResult<T>> RingFuture<'a, T, C> {
         iopoll: bool,
         owned_resources: CompletionResources,
     ) -> Self {
-        let entry = Some(entry.into());
+        Self::with_resources(
+            |_| entry.into(),
+            fd,
+            timeout,
+            io_type,
+            iopoll,
+            owned_resources,
+        )
+    }
+
+    fn with_resources(
+        make_entry: impl FnOnce(&CompletionResources) -> SQE,
+        fd: i32,
+        timeout: Option<Duration>,
+        io_type: IOType,
+        iopoll: bool,
+        owned_resources: CompletionResources,
+    ) -> Self {
         let mut task_state = TaskState::get();
         let task = task_state.current_task.as_ref().unwrap().clone();
         let tag = task_state.get_next_tag();
@@ -98,7 +119,7 @@ impl<'a, T: Unpin, C: MakeResult<T>> RingFuture<'a, T, C> {
 
         let handle = task_state.new_completion(Completion {
             state: MutInPlaceCell::new(CompletionState::Idle {
-                entry,
+                entry: None,
                 timespec: timespec.is_some(),
             }),
             owned_resources,
@@ -107,8 +128,6 @@ impl<'a, T: Unpin, C: MakeResult<T>> RingFuture<'a, T, C> {
             task_index: task.task_index,
             iopoll,
         });
-
-        task.register_io(&handle);
 
         let activity_id = task.activity_id.get();
         task_state.write_event(
@@ -120,9 +139,21 @@ impl<'a, T: Unpin, C: MakeResult<T>> RingFuture<'a, T, C> {
                 activity_id,
             },
         );
+        drop(task_state);
+
+        let entry = make_entry(&handle.owned_resources);
+        handle.state.use_mut(|state| {
+            let CompletionState::Idle { entry: slot, .. } = state else {
+                unreachable!()
+            };
+            *slot = Some(entry);
+        });
+        task.register_io(&handle);
 
         Self {
             handle: Some(handle),
+            #[cfg(feature = "fault_injection")]
+            buffer_fault: None,
             _marker: std::marker::PhantomData,
         }
     }
@@ -149,6 +180,7 @@ impl<'a, T: Unpin, C: MakeResult<T>> Future for RingFuture<'a, T, C> {
     type Output = Result<T, Errno>;
 
     fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
+        let this = self.get_mut();
         let mut task_state = TaskState::get();
 
         #[cfg(feature = "fault_injection")]
@@ -158,7 +190,13 @@ impl<'a, T: Unpin, C: MakeResult<T>> Future for RingFuture<'a, T, C> {
             } else {
                 let fault = *fault;
                 task_state.fault = None;
-                return Poll::Ready(Err(fault));
+                let completion = this.handle.as_ref().unwrap();
+                if matches!(completion.owned_resources, CompletionResources::Buffer(_)) {
+                    this.buffer_fault = Some(fault);
+                    completion.cancel(&mut task_state);
+                } else {
+                    return Poll::Ready(Err(fault));
+                }
             }
         }
 
@@ -169,7 +207,7 @@ impl<'a, T: Unpin, C: MakeResult<T>> Future for RingFuture<'a, T, C> {
         let trace_buffer = &task_state_ref.trace_buffer;
         let ring = &mut task_state_ref.ring;
         let ring_poll = &mut task_state_ref.ring_poll;
-        let handle_ref = &mut self.get_mut().handle;
+        let handle_ref = &mut this.handle;
         let completion = handle_ref
             .as_ref()
             .expect("It is illegal to poll a completed future");
@@ -224,12 +262,13 @@ impl<'a, T: Unpin, C: MakeResult<T>> Future for RingFuture<'a, T, C> {
                 *state = CompletionState::Submitted {
                     waker: cx.waker().clone(),
                     activity_id,
-                    tag,
                     canceled: false,
                 };
+                crate::runtime::track_buffer_send(completion);
                 Poll::Pending
             }
-            CompletionState::Submitted { waker, .. } => {
+            CompletionState::Submitted { waker, .. }
+            | CompletionState::AwaitingNotification { waker, .. } => {
                 let current_task_state = task.get_state();
                 if current_task_state == TaskReadyState::Aborted {
                     // If we were aborted while suspended waiting for I/O, then
@@ -279,9 +318,99 @@ impl<'a, T: Unpin, C: MakeResult<T>> Future for RingFuture<'a, T, C> {
         if matches!(result, Poll::Ready(_)) {
             let completion = handle_ref.take().unwrap();
             task_state.return_completion(completion);
+            #[cfg(feature = "fault_injection")]
+            if let Some(fault) = this.buffer_fault {
+                return Poll::Ready(Err(fault));
+            }
         }
 
         result
+    }
+}
+
+/// Keeps the descriptor and buffer alive independently of the awaiting task.
+pub(crate) struct BufferFuture<B: 'static> {
+    future: UsizeFuture<'static>,
+    completion: Option<Rc<Completion>>,
+    _marker: std::marker::PhantomData<fn() -> B>,
+}
+
+impl<B: 'static> BufferFuture<B> {
+    pub(crate) fn new<Entry: Into<SQE>>(
+        buffer: Box<B>,
+        make_entry: impl FnOnce(&B) -> Entry,
+        fd: i32,
+        timeout: Option<Duration>,
+        io_type: IOType,
+    ) -> Self {
+        let future = UsizeFuture::with_resources(
+            |resources| {
+                let CompletionResources::Buffer(buffer) = resources else {
+                    unreachable!()
+                };
+                // Take the pointer only after even an inline buffer is at its final address.
+                let owner = buffer.owner.borrow();
+                make_entry(owner.as_ref().unwrap().downcast_ref::<B>().unwrap()).into()
+            },
+            fd,
+            timeout,
+            io_type,
+            false,
+            CompletionResources::Buffer(CompletionBuffer {
+                owner: std::cell::RefCell::new(Some(buffer)),
+                abandoned: std::cell::Cell::new(false),
+                submission: std::cell::Cell::new(None),
+            }),
+        );
+        Self {
+            completion: future.handle.clone(),
+            future,
+            _marker: std::marker::PhantomData,
+        }
+    }
+
+    #[cfg(feature = "fault_injection")]
+    pub(crate) fn was_fault_injected(&self) -> bool {
+        self.future.buffer_fault.is_some()
+    }
+}
+
+impl<B: 'static> Future for BufferFuture<B> {
+    type Output = BufferResult<usize, Box<B>>;
+
+    fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
+        let this = self.get_mut();
+        let result = std::task::ready!(Pin::new(&mut this.future).poll(cx));
+        let completion = this.completion.take().unwrap();
+        let CompletionResources::Buffer(buffer) = &completion.owned_resources else {
+            unreachable!()
+        };
+        let owner = buffer.owner.take().unwrap();
+        TaskState::get().return_completion(completion);
+        Poll::Ready((result, owner.downcast::<B>().unwrap()))
+    }
+}
+
+impl<B: 'static> Drop for BufferFuture<B> {
+    fn drop(&mut self) {
+        if let Some(completion) = &self.completion {
+            let CompletionResources::Buffer(buffer) = &completion.owned_resources else {
+                unreachable!()
+            };
+            let pending = completion.state.use_mut(|state| {
+                matches!(
+                    state,
+                    CompletionState::Submitted { .. }
+                        | CompletionState::AwaitingNotification { .. }
+                )
+            });
+            if pending {
+                buffer.abandoned.set(true);
+            } else {
+                // User destructors may call runtime operations, even when a scope retains the Rc.
+                drop(buffer.owner.take());
+            }
+        }
     }
 }
 
@@ -313,7 +442,7 @@ impl<'a, T: Unpin, C: MakeResult<T>> Drop for RingFuture<'a, T, C> {
                     match state {
                         // The I/O has been submitted to the kernel but is not yet complete, not safe
                         // unless we own the resources and thus control their lifetime
-                        CompletionState::Submitted { .. } => {
+                        CompletionState::Submitted { .. } | CompletionState::AwaitingNotification { .. } => {
                             std::mem::needs_drop::<T>() || matches!(
                                 owned_resources,
                                 CompletionResources::None | CompletionResources::CloseFd(_)
@@ -424,6 +553,350 @@ impl MakeResult<[u64; 2]> for ResultToCqe {
 mod test {
     use crate::{AsyncEvent, Errno, OwnedFd, operations};
     use std::rc::Rc;
+
+    struct DropProbe(Rc<std::cell::Cell<usize>>);
+
+    impl Drop for DropProbe {
+        fn drop(&mut self) {
+            // A user destructor must be free to call back into the runtime.
+            drop(crate::task::TaskState::get());
+            self.0.set(self.0.get() + 1);
+        }
+    }
+
+    fn buffer_future(drops: &Rc<std::cell::Cell<usize>>) -> super::BufferFuture<DropProbe> {
+        super::BufferFuture::new(
+            Box::new(DropProbe(drops.clone())),
+            |_| rustix_uring::opcode::Nop::new().build(),
+            -1,
+            None,
+            crate::io_type::IOType::Send,
+        )
+    }
+
+    struct TestSendBuffer {
+        _drop: DropProbe,
+        _fd: OwnedFd,
+        bytes: Vec<u8>,
+    }
+
+    fn backpressured_send(
+        drops: &Rc<std::cell::Cell<usize>>,
+    ) -> (super::BufferFuture<TestSendBuffer>, OwnedFd) {
+        use std::{net::TcpStream, os::fd::AsRawFd};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        rustix::net::sockopt::set_socket_recv_buffer_size(&listener, 4096).unwrap();
+        let fd = OwnedFd::from(TcpStream::connect(listener.local_addr().unwrap()).unwrap());
+        let (peer, _) = listener.accept().unwrap();
+        let raw = fd.as_raw_fd();
+        let zero_copy = crate::task::TaskState::get()
+            .probe
+            .is_supported(rustix_uring::opcode::SendZc::CODE);
+        let future = super::BufferFuture::new(
+            Box::new(TestSendBuffer {
+                _drop: DropProbe(drops.clone()),
+                _fd: fd,
+                bytes: vec![0x5a; 32 * 1024],
+            }),
+            |buffer| {
+                let flags = operations::SendFlags::DONTWAIT | operations::SendFlags::NOSIGNAL;
+                let fd = rustix_uring::types::Fd(raw);
+                if zero_copy {
+                    rustix_uring::opcode::SendZc::new(
+                        fd,
+                        buffer.bytes.as_ptr(),
+                        buffer.bytes.len() as u32,
+                    )
+                    .flags(flags)
+                    .build()
+                } else {
+                    rustix_uring::opcode::Send::new(
+                        fd,
+                        buffer.bytes.as_ptr(),
+                        buffer.bytes.len() as u32,
+                    )
+                    .flags(flags)
+                    .build()
+                }
+            },
+            raw,
+            None,
+            crate::io_type::IOType::Send,
+        );
+        (future, peer.into())
+    }
+
+    // Take the kernel's one reference without enqueuing a real SQE. Tests can
+    // then poll or drop the future between primary and notification CQEs.
+    struct TestSubmission(*const crate::Completion);
+
+    impl TestSubmission {
+        fn new<B>(future: &super::BufferFuture<B>) -> Self {
+            let completion = future.completion.as_ref().unwrap();
+            completion.state.use_mut(|state| {
+                *state = crate::CompletionState::Submitted {
+                    waker: futures::task::noop_waker(),
+                    activity_id: uuid::Uuid::nil(),
+                    canceled: false,
+                };
+            });
+            crate::task::TaskState::get()
+                .stats
+                .increment_in_flight_io(1);
+            crate::runtime::track_buffer_send(completion);
+            Self(Rc::into_raw(completion.clone()))
+        }
+
+        fn cqe(&mut self, flags: rustix_uring::cqueue::Flags, result: Result<u32, Errno>) {
+            let ptr = self.0;
+            assert!(!ptr.is_null());
+            if !flags.contains(rustix_uring::cqueue::Flags::MORE) {
+                self.0 = std::ptr::null();
+            }
+            // SAFETY: new() gave this sequence one raw Rc; only the terminal CQE consumes it.
+            drop(unsafe {
+                crate::runtime::process_cqe(
+                    crate::task::TaskState::get(),
+                    false,
+                    ptr,
+                    flags,
+                    || result,
+                    #[cfg(feature = "io_uring_cmd")]
+                    [0; 2],
+                )
+            });
+        }
+    }
+
+    #[crate::test]
+    async fn send_zc_returns_primary_result_only_after_release() {
+        use rustix_uring::cqueue::Flags;
+        let drops = Rc::new(std::cell::Cell::new(0));
+        let in_flight = || crate::task::TaskState::get().stats.in_flight_io.get();
+        let baseline = in_flight();
+        for (index, (primary, more)) in
+            [(Ok(3), true), (Err(Errno::OPNOTSUPP), true), (Ok(0), false)]
+                .into_iter()
+                .enumerate()
+        {
+            let mut future = buffer_future(&drops);
+            let mut submission = TestSubmission::new(&future);
+            if more {
+                submission.cqe(Flags::MORE, primary);
+                assert!(futures::poll!(&mut future).is_pending());
+                future.future.cancel();
+                assert_eq!(in_flight(), baseline + 1);
+                submission.cqe(Flags::NOTIF, Ok(0));
+            } else {
+                submission.cqe(Flags::empty(), primary);
+            }
+            assert_eq!(in_flight(), baseline);
+            let (result, buffer) = future.await;
+            assert_eq!(result, primary.map(|n| n as usize));
+            assert_eq!(drops.get(), index);
+            drop(buffer);
+            assert_eq!(drops.get(), index + 1);
+        }
+    }
+
+    #[crate::test]
+    async fn send_zc_abandoned_buffer_released_even_inside_io_scope() {
+        use rustix_uring::cqueue::Flags;
+        let drops = Rc::new(std::cell::Cell::new(0));
+        operations::io_scope(async || {
+            drop(buffer_future(&drops));
+            assert_eq!(drops.get(), 1);
+
+            let future = buffer_future(&drops);
+            let mut submission = TestSubmission::new(&future);
+            submission.cqe(Flags::MORE, Ok(4));
+            drop(future);
+            assert_eq!(drops.get(), 1);
+            operations::nop().await.unwrap();
+            submission.cqe(Flags::NOTIF, Ok(0));
+            assert_eq!(drops.get(), 2);
+
+            let future = buffer_future(&drops);
+            TestSubmission::new(&future).cqe(Flags::empty(), Err(Errno::PIPE));
+            drop(future);
+            assert_eq!(drops.get(), 3);
+        })
+        .await;
+    }
+
+    #[crate::test]
+    async fn send_zc_scope_does_not_join_owned_release() {
+        let drops = Rc::new(std::cell::Cell::new(0));
+        let mut submission = operations::io_scope(async || {
+            let future = buffer_future(&drops);
+            let mut submission = TestSubmission::new(&future);
+            submission.cqe(rustix_uring::cqueue::Flags::MORE, Ok(3));
+            drop(future);
+            submission
+        })
+        .await;
+        assert_eq!(drops.get(), 0);
+        submission.cqe(rustix_uring::cqueue::Flags::NOTIF, Ok(0));
+        assert_eq!(drops.get(), 1);
+    }
+
+    #[crate::test]
+    async fn send_zc_scope_exit_does_not_wait_for_notification() {
+        use std::time::Duration;
+        let drops = Rc::new(std::cell::Cell::new(0));
+        let peer = operations::io_scope(async || {
+            let (mut future, peer) = backpressured_send(&drops);
+            assert!(futures::poll!(&mut future).is_pending());
+            operations::sleep(Duration::from_millis(50)).await.unwrap();
+            drop(future);
+            peer
+        })
+        .await;
+
+        let mut received = vec![0; 32 * 1024];
+        let mut offset = 0;
+        while offset < received.len() {
+            let count = operations::recv(
+                &peer,
+                &mut received[offset..],
+                operations::RecvFlags::empty(),
+                Some(Duration::from_secs(2)),
+            )
+            .await
+            .unwrap();
+            assert_ne!(count, 0);
+            offset += count;
+        }
+        assert!(received.iter().all(|&byte| byte == 0x5a));
+        for _ in 0..1000 {
+            if drops.get() == 1 {
+                break;
+            }
+            operations::sleep(Duration::from_millis(1)).await.unwrap();
+        }
+        assert_eq!(drops.get(), 1);
+    }
+
+    #[crate::test]
+    async fn send_zc_forgotten_future_keeps_its_buffer() {
+        use rustix_uring::cqueue::Flags;
+        let drops = Rc::new(std::cell::Cell::new(0));
+        let future = buffer_future(&drops);
+        let mut submission = TestSubmission::new(&future);
+        let forgotten = Box::into_raw(Box::new(future));
+        submission.cqe(Flags::MORE, Ok(9));
+        operations::nop().await.unwrap();
+        submission.cqe(Flags::NOTIF, Ok(0));
+        assert_eq!(drops.get(), 0);
+        // SAFETY: reclaim the deliberately leaked Box once for test cleanup.
+        let (result, buffer) = unsafe { Box::from_raw(forgotten) }.await;
+        assert_eq!(result, Ok(9));
+        drop(buffer);
+        assert_eq!(drops.get(), 1);
+    }
+
+    #[test]
+    fn send_zc_shutdown_drains_a_submitted_future_returned_by_block_on() {
+        use std::os::fd::AsRawFd;
+        let drops = Rc::new(std::cell::Cell::new(0));
+        let probe = DropProbe(drops.clone());
+        let (future, _peer) = crate::run(0, async move {
+            let (fd, peer) = crate::pipe::bipipe();
+            let raw = fd.as_raw_fd();
+            // This target cannot complete until shutdown cancels it.
+            let mut future = super::BufferFuture::new(
+                Box::new((probe, fd)),
+                |_| {
+                    rustix_uring::opcode::PollAdd::new(
+                        rustix_uring::types::Fd(raw),
+                        libc::POLLIN as u32,
+                    )
+                    .build()
+                },
+                raw,
+                None,
+                crate::io_type::IOType::Send,
+            );
+            assert!(futures::poll!(&mut future).is_pending());
+            (future, peer)
+        })
+        .unwrap()
+        .unwrap();
+        assert_eq!(drops.get(), 0);
+        drop(future);
+        assert_eq!(drops.get(), 1);
+    }
+
+    #[test]
+    fn send_zc_shutdown_retains_unreleased_buffer() {
+        let drops = Rc::new(std::cell::Cell::new(0));
+        let task_drops = drops.clone();
+        let (future, submission) = crate::run(0, async move {
+            let mut future = buffer_future(&task_drops);
+            let mut submission = TestSubmission::new(&future);
+            submission.cqe(rustix_uring::cqueue::Flags::MORE, Ok(3));
+            assert!(futures::poll!(&mut future).is_pending());
+            (future, submission)
+        })
+        .unwrap()
+        .unwrap();
+        drop(future);
+        assert_eq!(drops.get(), 0);
+        // SAFETY: this test never queued an SQE. Simulate the kernel releasing
+        // the one raw Rc created by TestSubmission::new.
+        drop(unsafe { Rc::from_raw(submission.0) });
+        assert_eq!(drops.get(), 1);
+    }
+
+    #[test]
+    fn send_zc_shutdown_does_not_wait_for_notification() {
+        let drops = Rc::new(std::cell::Cell::new(0));
+        let task_drops = drops.clone();
+        let (future, _peer, completion) = crate::run(0, async move {
+            let (mut future, peer) = backpressured_send(&task_drops);
+            let completion = future.completion.as_ref().unwrap().clone();
+            assert!(futures::poll!(&mut future).is_pending());
+            operations::sleep(std::time::Duration::from_millis(50))
+                .await
+                .unwrap();
+            (future, peer, completion)
+        })
+        .unwrap()
+        .unwrap();
+        let pending = completion.state.use_mut(|state| match state {
+            crate::CompletionState::AwaitingNotification { result, .. } => {
+                assert_eq!(*result, Ok(32 * 1024));
+                true
+            }
+            crate::CompletionState::Completed { result, .. } => {
+                assert_eq!(*result, Ok(32 * 1024));
+                false
+            }
+            _ => panic!("shutdown must settle the primary result"),
+        });
+        drop(future);
+        // A closed ring cannot deliver its notification. The raw Completion
+        // reference must retain the buffer if release has not been observed.
+        assert_eq!(drops.get(), usize::from(!pending));
+    }
+
+    #[cfg(feature = "fault_injection")]
+    #[crate::test]
+    async fn send_zc_injected_fault_waits_for_release() {
+        use rustix_uring::cqueue::Flags;
+        let drops = Rc::new(std::cell::Cell::new(0));
+        let mut future = buffer_future(&drops);
+        let mut submission = TestSubmission::new(&future);
+        submission.cqe(Flags::MORE, Ok(10));
+        operations::inject_fault(0, Errno::FAULT);
+        assert!(futures::poll!(&mut future).is_pending());
+        submission.cqe(Flags::NOTIF, Ok(0));
+        let (result, buffer) = future.await;
+        assert_eq!(result, Err(Errno::FAULT));
+        assert_eq!(drops.get(), 0);
+        drop(buffer);
+        assert_eq!(drops.get(), 1);
+    }
 
     async fn completion_result<T: Unpin, C: super::MakeResult<T>>(
         future: &super::RingFuture<'_, T, C>,
