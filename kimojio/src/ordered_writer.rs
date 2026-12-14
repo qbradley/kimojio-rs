@@ -268,11 +268,17 @@ async fn send_all<B: AsRef<[u8]> + 'static>(
     let mut zero_copy = *supported && len >= min_zero_copy;
     let fd_num = fd.as_raw_fd();
     while written < len {
+        let flags = if zero_copy {
+            // Let the kernel retry a backpressured send without another SQE.
+            SendFlags::NOSIGNAL | SendFlags::from_bits_retain(libc::MSG_WAITALL as u32)
+        } else {
+            SendFlags::NOSIGNAL
+        };
         let mut attempt = BufferFuture::new(
             Box::new((fd.clone(), write.clone())),
             |(_, write)| {
                 let bytes = &write.buffer.as_ref().unwrap().as_ref()[written..];
-                owned_send_entry(fd_num, bytes, SendFlags::NOSIGNAL, zero_copy)
+                owned_send_entry(fd_num, bytes, flags, zero_copy)
             },
             fd_num,
             None,
@@ -323,10 +329,15 @@ mod tests {
 
     #[crate::test]
     async fn ordered_writer_keeps_short_sends_ordered_and_dropped_receipts_do_not_stall() {
+        let (tx, rx) = tcp_pair();
+        assert_ordered(tx, rx).await;
+    }
+
+    fn tcp_pair() -> (OwnedFd, OwnedFd) {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let tx = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
         let (rx, _) = listener.accept().unwrap();
-        assert_ordered(tx.into(), rx.into()).await;
+        (tx.into(), rx.into())
     }
 
     #[crate::test]
@@ -450,18 +461,21 @@ mod tests {
     #[crate::test]
     async fn ordered_writer_drop_cancels_without_waiting_for_the_peer() {
         let (tx, rx) = UnixStream::pair().unwrap();
+        assert_drop_cancels(tx.into(), rx.into()).await;
+        let (tx, rx) = tcp_pair();
+        assert_drop_cancels(tx, rx).await;
+    }
+
+    async fn assert_drop_cancels(tx: OwnedFd, rx: OwnedFd) {
         rustix::net::sockopt::set_socket_send_buffer_size(&tx, 4096).unwrap();
-        let mut writer = OrderedWriter::new(tx.into(), NonZeroUsize::new(2).unwrap());
+        let mut writer = OrderedWriter::new(tx, NonZeroUsize::new(2).unwrap());
         let first = writer.enqueue(vec![1; 512 * 1024]).await.unwrap();
         let second = writer.enqueue(vec![2]).await.unwrap();
-        let rx = OwnedFd::from(rx);
         let mut byte = [0];
         assert_eq!(recv(&rx, &mut byte, RecvFlags::empty(), None).await, Ok(1));
         drop(writer);
 
         let deadline = Some(std::time::Instant::now() + std::time::Duration::from_secs(2));
-        let (result, _) = first.recv_with_deadline(deadline).await.unwrap();
-        assert_eq!(result.unwrap_err().errno, Errno::CANCELED);
         assert_eq!(
             second.recv_with_deadline(deadline).await.unwrap(),
             (
@@ -472,5 +486,27 @@ mod tests {
                 vec![2]
             )
         );
+        // The first buffer may still need a release CQE. Let the peer consume
+        // the accepted prefix without waiting for the receipt first.
+        let mut bytes = vec![0; 512 * 1024];
+        let mut total = 0;
+        loop {
+            let n = recv(
+                &rx,
+                &mut bytes[total..],
+                RecvFlags::empty(),
+                Some(std::time::Duration::from_secs(2)),
+            )
+            .await
+            .unwrap();
+            if n == 0 {
+                break;
+            }
+            total += n;
+            assert!(total < bytes.len() - 1);
+        }
+        assert!(bytes[..total].iter().all(|&byte| byte == 1));
+        let (result, _) = first.recv_with_deadline(deadline).await.unwrap();
+        assert_eq!(result.unwrap_err().errno, Errno::CANCELED);
     }
 }
