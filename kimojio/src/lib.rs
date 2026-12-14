@@ -31,6 +31,7 @@ pub mod io_type;
 mod message_pipe;
 mod mut_in_place_cell;
 pub mod operations;
+mod ordered_writer;
 pub mod pipe;
 mod pointer_buffer;
 mod prefix_buffer;
@@ -79,6 +80,7 @@ pub use message_pipe::{
 };
 pub use mut_in_place_cell::MutInPlaceCell;
 use operations::kernel_version;
+pub use ordered_writer::{OrderedWriter, WriteError, WriteReceipt};
 use pointer_buffer::{pointer_from_buffer, pointer_to_buffer};
 pub use prefix_buffer::{BufferView, OwnedBuffer, PrefixBuffer, StaticBuffer};
 pub use resolver::{ResolveError, resolve};
@@ -121,7 +123,7 @@ enum CompletionState {
     /// SEND_ZC has a result, but the kernel still holds the buffer.
     AwaitingNotification {
         result: Result<u32, Errno>,
-        waker: Waker,
+        waker: Option<Waker>,
         activity_id: Uuid,
     },
     /// The I/O is completed
@@ -158,6 +160,7 @@ struct CompletionBuffer {
     owner: std::cell::RefCell<Option<Box<dyn std::any::Any>>>,
     abandoned: std::cell::Cell<bool>,
     submission: std::cell::Cell<Option<Index>>,
+    wake_on_primary: std::cell::Cell<bool>,
 }
 
 impl Completion {

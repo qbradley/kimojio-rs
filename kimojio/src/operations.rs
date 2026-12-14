@@ -821,19 +821,7 @@ async fn send_zc_with_support<B: AsRef<[u8]> + 'static>(
     loop {
         let mut attempt = BufferFuture::new(
             owner,
-            |(_, buffer)| {
-                let bytes = buffer.as_ref();
-                let len = u32::try_from(bytes.len()).unwrap_or(u32::MAX);
-                if zero_copy {
-                    opcode::SendZc::new(Fd(fd_num), bytes.as_ptr(), len)
-                        .flags(flags)
-                        .build()
-                } else {
-                    opcode::Send::new(Fd(fd_num), bytes.as_ptr(), len)
-                        .flags(flags)
-                        .build()
-                }
-            },
+            |(_, buffer)| owned_send_entry(fd_num, buffer.as_ref(), flags, zero_copy),
             fd_num,
             remaining,
             IOType::Send,
@@ -855,6 +843,24 @@ async fn send_zc_with_support<B: AsRef<[u8]> + 'static>(
             };
             remaining = Some(left);
         }
+    }
+}
+
+pub(crate) fn owned_send_entry(
+    fd: i32,
+    bytes: &[u8],
+    flags: SendFlags,
+    zero_copy: bool,
+) -> rustix_uring::squeue::Entry {
+    let len = u32::try_from(bytes.len()).unwrap_or(u32::MAX);
+    if zero_copy {
+        opcode::SendZc::new(Fd(fd), bytes.as_ptr(), len)
+            .flags(flags)
+            .build()
+    } else {
+        opcode::Send::new(Fd(fd), bytes.as_ptr(), len)
+            .flags(flags)
+            .build()
     }
 }
 
