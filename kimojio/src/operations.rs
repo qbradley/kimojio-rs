@@ -55,12 +55,13 @@ pub use rustix_uring::types::{OFlags, Statx};
 
 use crate::async_event::TaskSource;
 use crate::io_type::IOType;
-use crate::ring_future::{OwnedFdFuture, UnitFuture, UsizeFuture};
+use crate::ring_future::{BufferFuture, OwnedFdFuture, UnitFuture, UsizeFuture};
 use crate::task::{IoScopeCompletions, Task, TaskReadyState, TaskState};
 use crate::task_ref::wake_task;
 use crate::tracing::Events;
 use crate::{
-    CanceledError, Completion, CompletionResources, CompletionState, Errno, TaskHandleError,
+    BufferResult, CanceledError, Completion, CompletionResources, CompletionState, Errno,
+    TaskHandleError,
 };
 use rustix::fd::{AsFd, AsRawFd};
 use rustix_uring::{
@@ -764,6 +765,97 @@ pub fn send<'a>(
         timeout,
         IOType::Send,
     )
+}
+
+/// Sends from an owned buffer, returning it only when the kernel no longer uses it.
+///
+/// Uses `IORING_OP_SEND_ZC` when available and a normal send when the kernel or
+/// socket protocol does not support it. `MSG_ZEROCOPY` is rejected. Success can be
+/// a short send; only the reported prefix was sent. Errors also return the buffer.
+///
+/// The timeout covers sending, not the subsequent wait for buffer release. Dropping
+/// the future requests cancellation without blocking or retracting bytes already
+/// sent. The runtime keeps the buffer and descriptor alive until kernel release.
+/// An `io_scope` does not wait for canceled owned-buffer requests. If the runtime
+/// closes its ring before buffer release, the completion and its resources are
+/// leaked rather than freed while the kernel can still use them.
+///
+/// ```
+/// use kimojio::{BufferResult, OwnedBuffer, OwnedFd, PrefixBuffer, operations::{send_zc, SendFlags}};
+/// use std::rc::Rc;
+///
+/// async fn send_prefix(fd: Rc<OwnedFd>, buf: OwnedBuffer) -> BufferResult<usize, OwnedBuffer> {
+///     let (result, mut buf) = send_zc(fd, buf, SendFlags::NOSIGNAL, None).await;
+///     if let Ok(n) = result {
+///         buf.take(n); // Keep the unsent suffix for the next call.
+///     }
+///     (result, buf)
+/// }
+/// ```
+pub async fn send_zc<B: AsRef<[u8]> + 'static>(
+    fd: Rc<OwnedFd>,
+    buffer: B,
+    flags: SendFlags,
+    timeout: Option<Duration>,
+) -> BufferResult<usize, B> {
+    let supported = TaskState::get().probe.is_supported(opcode::SendZc::CODE);
+    send_zc_with_support(fd, buffer, flags, timeout, supported).await
+}
+
+async fn send_zc_with_support<B: AsRef<[u8]> + 'static>(
+    fd: Rc<OwnedFd>,
+    buffer: B,
+    flags: SendFlags,
+    timeout: Option<Duration>,
+    mut zero_copy: bool,
+) -> BufferResult<usize, B> {
+    // MSG_ZEROCOPY uses the socket error queue, not a CQE, to signal release.
+    if flags.bits() & libc::MSG_ZEROCOPY as u32 != 0 {
+        return (Err(Errno::INVAL), buffer);
+    }
+
+    let fd_num = fd.as_raw_fd();
+    let mut owner = Box::new((fd, buffer));
+    let start = timeout.map(|duration| (Instant::now(), duration));
+    let mut remaining = timeout;
+    loop {
+        let mut attempt = BufferFuture::new(
+            owner,
+            |(_, buffer)| {
+                let bytes = buffer.as_ref();
+                let len = u32::try_from(bytes.len()).unwrap_or(u32::MAX);
+                if zero_copy {
+                    opcode::SendZc::new(Fd(fd_num), bytes.as_ptr(), len)
+                        .flags(flags)
+                        .build()
+                } else {
+                    opcode::Send::new(Fd(fd_num), bytes.as_ptr(), len)
+                        .flags(flags)
+                        .build()
+                }
+            },
+            fd_num,
+            remaining,
+            IOType::Send,
+        );
+        let result;
+        (result, owner) = (&mut attempt).await;
+        #[cfg(feature = "fault_injection")]
+        if attempt.was_fault_injected() {
+            // An injected EOPNOTSUPP may hide a successful send. Never send twice.
+            return (result, owner.1);
+        }
+        if !zero_copy || result != Err(Errno::OPNOTSUPP) {
+            return (result, owner.1);
+        }
+        zero_copy = false;
+        if let Some((start, limit)) = start {
+            let Some(left) = limit.checked_sub(start.elapsed()).filter(|d| !d.is_zero()) else {
+                return (Err(Errno::TIME), owner.1);
+            };
+            remaining = Some(left);
+        }
+    }
 }
 
 /// Receives data from a socket.
@@ -1846,19 +1938,9 @@ pub fn io_scope_cancel() {
     task.cancel_io_scope_completions(task_state);
 }
 
-/// If called with an io_scope callback, will cancel all the pending
-/// I/O accumulated since the start of the scope. The scope remains
-/// open and will continue gathering I/O until it exits.
-///
-/// Calling io_scope_cancel before returning from an io_scope is a
-/// way to ensure that futures in the scope have completed before
-/// they drop.
-///
-/// Note that this is a blocking call. Other tasks in this uringruntime
-/// thread will not make progress until this call returns. It should
-/// most likely be the last call in the io_scope callback. If there are
-/// I/O that do not respond quickly to cancellation then that could cause
-/// stalls.
+/// Cancels gathered I/O and waits for operations that borrow caller memory.
+/// Owned-buffer requests retain their resources through completion instead.
+/// Other tasks on this thread cannot progress while this call drains I/O.
 fn io_scope_cancel_and_wait_internal(new_io_scope_completions: Option<IoScopeCompletions>) {
     let mut task_state = TaskState::get();
     let task = task_state.get_current_task();
@@ -1866,10 +1948,10 @@ fn io_scope_cancel_and_wait_internal(new_io_scope_completions: Option<IoScopeCom
     // restore remembered completions and get the I/O gathered for this task while f was running
     let gathered_completions = task.replace_io_scope_completions(new_io_scope_completions);
 
-    // now we have to wait until all gathered completions are done.
+    // Owned-buffer requests retain their own memory after cancellation.
     if let Some(mut gathered_completions) = gathered_completions {
-        // Fast path: everything the scope started already completed, so skip the ring enter.
-        retain_incomplete(&mut gathered_completions.completions, &mut task_state);
+        // No borrowed I/O or waits need draining, so skip the ring enter.
+        retain_scope_io(&mut gathered_completions.completions, &mut task_state);
         if gathered_completions.completions.is_empty() && gathered_completions.waits.is_empty() {
             return;
         }
@@ -1878,7 +1960,7 @@ fn io_scope_cancel_and_wait_internal(new_io_scope_completions: Option<IoScopeCom
         task_state = crate::runtime::submit_and_complete_io_all(task_state, true);
 
         // 2. cancel the gathered completions
-        retain_incomplete(&mut gathered_completions.completions, &mut task_state);
+        retain_scope_io(&mut gathered_completions.completions, &mut task_state);
 
         for completion in &gathered_completions.completions {
             completion.cancel(&mut task_state);
@@ -1897,15 +1979,15 @@ fn io_scope_cancel_and_wait_internal(new_io_scope_completions: Option<IoScopeCom
         while !gathered_completions.completions.is_empty() {
             task_state = crate::runtime::submit_and_complete_io_all(task_state, true);
 
-            retain_incomplete(&mut gathered_completions.completions, &mut task_state);
+            retain_scope_io(&mut gathered_completions.completions, &mut task_state);
         }
     }
 }
 
-/// Calls the function f, ensuring that any IO operations
-/// initiated by the current task while calling f are
-/// complete by the time f returns. Any IO operations
-/// that are in progress when f returns will be cancelled.
+/// Calls `f`, canceling pending I/O when it finishes.
+///
+/// Borrowed I/O completes before the scope returns. Owned-buffer requests can
+/// finish later; their completions keep their resources alive.
 pub fn io_scope<'a, T>(f: impl AsyncFnOnce() -> T + 'a) -> impl Future<Output = T> + 'a {
     IoScopeFuture {
         inner: CatchUnwindFuture { f: f() },
@@ -2015,15 +2097,16 @@ impl<F: Future> Future for IoScopeFuture<F> {
     }
 }
 
-fn retain_incomplete(vec: &mut Vec<Rc<Completion>>, task_state: &mut TaskState) {
+fn retain_scope_io(vec: &mut Vec<Rc<Completion>>, task_state: &mut TaskState) {
     let mut index = 0;
     while index < vec.len() {
         let completion = vec.get(index).unwrap();
-        let retain = completion.state.use_mut(|state| {
-            matches!(
-                state,
-                CompletionState::Idle { .. } | CompletionState::Submitted { .. }
-            )
+        let owns_buffer = matches!(completion.owned_resources, CompletionResources::Buffer(_));
+        let retain = completion.state.use_mut(|state| match state {
+            CompletionState::Idle { .. } => true,
+            CompletionState::Submitted { canceled, .. } => !owns_buffer || !*canceled,
+            CompletionState::AwaitingNotification { .. } => !owns_buffer,
+            CompletionState::Completed { .. } | CompletionState::Terminated => false,
         });
         if !retain {
             let completion = vec.swap_remove(index);
@@ -2430,6 +2513,129 @@ mod test {
     use crate::{AsyncEvent, CanceledError, Errno, MutInPlaceCell};
 
     use super::{accept, recv, send, spawn_task};
+
+    #[crate::test]
+    async fn send_zc_tcp_and_missing_opcode_fallback() {
+        use std::{io::Read, net::TcpStream};
+        for use_probe in [true, false] {
+            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+            let tx = Rc::new(
+                TcpStream::connect(listener.local_addr().unwrap())
+                    .unwrap()
+                    .into(),
+            );
+            let (mut rx, _) = listener.accept().unwrap();
+            rx.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+            let bytes = b"owned send";
+            let buffer = crate::StaticBuffer::<64>::with(bytes);
+            let (result, returned) = if use_probe {
+                operations::send_zc(tx, buffer, SendFlags::NOSIGNAL, None).await
+            } else {
+                operations::send_zc_with_support(tx, buffer, SendFlags::NOSIGNAL, None, false).await
+            };
+            assert_eq!(result, Ok(bytes.len()));
+            assert_eq!(returned.as_ref(), bytes);
+            let mut received = Vec::new();
+            rx.read_to_end(&mut received).unwrap();
+            assert_eq!(&received, bytes);
+        }
+    }
+
+    #[crate::test]
+    async fn send_zc_unix_fallback_returns_original_allocation() {
+        use std::{io::Read, os::unix::net::UnixStream};
+        let (tx, mut rx) = UnixStream::pair().unwrap();
+        rx.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+        let buffer = b"protocol fallback".to_vec();
+        let original_ptr = buffer.as_ptr();
+        let (result, returned) = operations::send_zc(
+            Rc::new(tx.into()),
+            buffer,
+            SendFlags::NOSIGNAL,
+            Some(Duration::from_secs(2)),
+        )
+        .await;
+        assert_eq!(result, Ok(returned.len()));
+        assert_eq!(returned.as_ptr(), original_ptr);
+        let mut received = Vec::new();
+        rx.read_to_end(&mut received).unwrap();
+        assert_eq!(received, returned);
+    }
+
+    #[crate::test]
+    async fn send_zc_preserves_errors_and_rejects_legacy_zerocopy() {
+        use std::os::unix::net::UnixStream;
+        let (tx, rx) = UnixStream::pair().unwrap();
+        let tx = Rc::new(crate::OwnedFd::from(tx));
+        drop(rx);
+        let flags = SendFlags::from_bits_retain(libc::MSG_ZEROCOPY as u32) | SendFlags::NOSIGNAL;
+        let (result, buffer) =
+            operations::send_zc_with_support(tx.clone(), [1], flags, None, false).await;
+        assert_eq!((result, buffer), (Err(Errno::INVAL), [1]));
+        assert_eq!(
+            operations::send_zc(tx, buffer, SendFlags::NOSIGNAL, None).await,
+            (Err(Errno::PIPE), [1])
+        );
+    }
+
+    #[crate::test]
+    async fn send_zc_short_send_returns_unsent_suffix_intact() {
+        use std::{io::Read, os::unix::net::UnixStream};
+        let (tx, mut rx) = UnixStream::pair().unwrap();
+        rustix::net::sockopt::set_socket_send_buffer_size(&tx, 4096).unwrap();
+        rx.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+        let payload = vec![0x45; 512 * 1024];
+        let (sent, returned) = operations::send_zc_with_support(
+            Rc::new(tx.into()),
+            payload,
+            SendFlags::DONTWAIT | SendFlags::NOSIGNAL,
+            None,
+            false,
+        )
+        .await;
+        let n = sent.unwrap();
+        assert!((1..returned.len()).contains(&n));
+        let mut received = Vec::new();
+        rx.read_to_end(&mut received).unwrap();
+        assert_eq!(received, returned[..n]);
+        assert_eq!(returned.len(), 512 * 1024);
+    }
+
+    #[cfg(feature = "fault_injection")]
+    #[crate::test]
+    async fn send_zc_injected_unsupported_error_does_not_duplicate_a_send() {
+        use std::{io::Read, net::TcpStream};
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let tx = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+        let (mut rx, _) = listener.accept().unwrap();
+        rx.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+        let mut future = Box::pin(operations::send_zc(
+            Rc::new(tx.into()),
+            *b"exactly once",
+            SendFlags::NOSIGNAL,
+            None,
+        ));
+        assert!(futures::poll!(&mut future).is_pending());
+        let mut received = [0; 12];
+        let mut n = 0;
+        while n < received.len() {
+            let count = recv(
+                &rx,
+                &mut received[n..],
+                RecvFlags::empty(),
+                Some(Duration::from_secs(2)),
+            )
+            .await
+            .unwrap();
+            assert_ne!(count, 0);
+            n += count;
+        }
+        operations::inject_fault(0, Errno::OPNOTSUPP);
+        let (result, buffer) = future.await;
+        assert_eq!(result, Err(Errno::OPNOTSUPP));
+        assert_eq!(received, buffer);
+        assert_eq!(rx.read(&mut [0; 1]).unwrap(), 0);
+    }
 
     #[crate::test]
     async fn drop_futures_test() {

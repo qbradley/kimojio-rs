@@ -1,13 +1,13 @@
 // Copyright (c) Microsoft Corporation.
 // Licensed under the MIT License.
-use std::rc::Rc;
+use std::{cell::RefCell, rc::Rc};
 
 use futures::Future;
 use rustix::thread::sched_getcpu;
-use rustix_uring::Errno;
+use rustix_uring::{Errno, cqueue::Flags};
 
 use crate::{
-    Completion, CompletionState, OwnedFd, RuntimeHandle,
+    Completion, CompletionResources, CompletionState, OwnedFd, RuntimeHandle,
     configuration::{BusyPoll, Configuration, ExitBehavior},
     task::{FutureOrResult, Task, TaskReadyState, TaskState},
     task_ref::create_waker,
@@ -15,6 +15,18 @@ use crate::{
     timer::Timer,
     tracing::Events,
 };
+
+thread_local! {
+    // Shutdown cancels pending primaries without joining buffer-release notifications.
+    static BUFFER_SENDS: RefCell<crate::HandleTable<Rc<Completion>>> = RefCell::default();
+}
+
+pub(super) fn track_buffer_send(completion: &Rc<Completion>) {
+    if let CompletionResources::Buffer(buffer) = &completion.owned_resources {
+        let index = BUFFER_SENDS.with_borrow_mut(|sends| sends.insert(completion.clone()));
+        buffer.submission.set(Some(index));
+    }
+}
 
 fn poll_task(task: Rc<Task>, mut task_state: TaskStateCellRef<'_>) -> TaskStateCellRef<'_> {
     if task.get_state() == TaskReadyState::Complete {
@@ -115,81 +127,112 @@ fn process_completions(
         );
     }
 
-    let mut completions = 0;
     while let Some(cqe) = task_state.get_next_cqe(iopoll) {
-        completions += 1;
-        // SAFETY: there was one Rc::into_raw when the SQE was successfully
-        // submitted and there will be one resulting CQE where we reconstitute
-        // the Rc. When a timeout is used, there is a compensating
-        // Rc::increment_strong_count() so the second CQE used for the timeout
-        // will hold a pointer to an Rc<> with a remaining ref count of 1,
-        // which is then still safe here.
-        let user_data_ptr = cqe.user_data().ptr();
-        // if user_data is None, then this is a timeout completion, we need to skip it
-        if user_data_ptr.is_null() {
-            // This is a timeout completion, we need to skip it
-            continue;
-        }
-        let pool_handle = unsafe { Rc::from_raw(user_data_ptr as *mut Completion) };
-
-        let mut result: Result<u32, Errno> = cqe.result();
-
-        let task_state_mut = &mut *task_state;
-        let trace = &mut task_state_mut.trace_buffer;
-
-        let waker = pool_handle.state.use_mut(|state| match state {
-            CompletionState::Idle { .. } => {
-                panic!("You can't get a completion for an entry that is not submitted")
-            }
-            CompletionState::Submitted {
-                waker,
-                canceled,
-                activity_id,
-                tag,
-            } => {
-                let waker = waker.clone();
-                if result == Err(Errno::CANCELED) && !*canceled {
-                    result = Err(Errno::TIME);
-                }
-
-                trace.write_event(
-                    pool_handle.task_index,
-                    Events::IoEnd {
-                        result: match result {
-                            Ok(_) => 0,
-                            Err(e) => e.raw_os_error(),
-                        },
-                        tag: *tag,
-                        activity_id: *activity_id,
-                    },
-                );
-
-                *state = CompletionState::Completed {
-                    result,
-                    #[cfg(feature = "io_uring_cmd")]
-                    big_cqe: *cqe.big_cqe(),
-                };
-
-                waker
-            }
-            CompletionState::Terminated | CompletionState::Completed { .. } => {
-                panic!("You can't get a completion twice")
-            }
-        });
-
-        task_state.return_completion(pool_handle);
-
-        // Drop and re-borrow task_state so that wake_by_ref has the option
-        // to access it via thread local storage.
-        let task_state_ref = task_state.into_inner();
-        waker.wake();
-        task_state = task_state_ref.borrow_mut();
+        // SAFETY: submission transfers one Rc to the kernel for this sequence of CQEs.
+        // Linked timeouts and cancel requests carry null user data instead.
+        task_state = unsafe {
+            process_cqe(
+                task_state,
+                iopoll,
+                cqe.user_data().ptr().cast(),
+                cqe.flags(),
+                || cqe.result(),
+                #[cfg(feature = "io_uring_cmd")]
+                *cqe.big_cqe(),
+            )
+        };
     }
+    task_state
+}
 
-    if iopoll {
-        task_state.stats.decrement_in_flight_io_poll(completions);
-    } else {
-        task_state.stats.decrement_in_flight_io(completions);
+/// `ptr` is null, or owns one `Rc::into_raw` reference through the final CQE.
+pub(super) unsafe fn process_cqe(
+    mut task_state: TaskStateCellRef<'_>,
+    iopoll: bool,
+    ptr: *const Completion,
+    flags: Flags,
+    primary_result: impl FnOnce() -> Result<u32, Errno>,
+    #[cfg(feature = "io_uring_cmd")] big_cqe: [u64; 2],
+) -> TaskStateCellRef<'_> {
+    if ptr.is_null() || !flags.contains(Flags::MORE) {
+        if iopoll {
+            task_state.stats.decrement_in_flight_io_poll(1);
+        } else {
+            task_state.stats.decrement_in_flight_io(1);
+        }
+    }
+    if let Some(completion) = unsafe { ptr.as_ref() } {
+        let terminal = completion.state.use_mut(|state| {
+            let (waker, activity_id, result) =
+                match std::mem::replace(state, CompletionState::Terminated) {
+                    CompletionState::Submitted {
+                        waker,
+                        activity_id,
+                        canceled,
+                    } => {
+                        debug_assert!(!flags.contains(Flags::NOTIF));
+                        let mut result = primary_result();
+                        if result == Err(Errno::CANCELED) && !canceled {
+                            result = Err(Errno::TIME);
+                        }
+                        if flags.contains(Flags::MORE) {
+                            *state = CompletionState::AwaitingNotification {
+                                result,
+                                waker,
+                                activity_id,
+                            };
+                            return None;
+                        }
+                        (waker, activity_id, result)
+                    }
+                    CompletionState::AwaitingNotification {
+                        result,
+                        waker,
+                        activity_id,
+                    } => {
+                        assert!(flags.contains(Flags::NOTIF) && !flags.contains(Flags::MORE));
+                        (waker, activity_id, result)
+                    }
+                    _ => panic!("unexpected CQE for an operation that is not pending"),
+                };
+            *state = CompletionState::Completed {
+                result,
+                #[cfg(feature = "io_uring_cmd")]
+                big_cqe,
+            };
+            Some((waker, activity_id, result))
+        });
+        let Some((waker, activity_id, result)) = terminal else {
+            // MORE retains the original raw Rc and the operation's in-flight count.
+            return task_state;
+        };
+
+        task_state.write_event(
+            completion.task_index,
+            Events::IoEnd {
+                result: result.err().map_or(0, |e| e.raw_os_error()),
+                tag: completion.tag,
+                activity_id,
+            },
+        );
+        let abandoned = match &completion.owned_resources {
+            CompletionResources::Buffer(buffer) => {
+                BUFFER_SENDS
+                    .with_borrow_mut(|sends| sends.remove(buffer.submission.take().unwrap()));
+                if buffer.abandoned.get() {
+                    buffer.owner.take()
+                } else {
+                    None
+                }
+            }
+            _ => None,
+        };
+        // SAFETY: this is the terminal CQE, the only path reclaiming the kernel's Rc.
+        task_state.return_completion(unsafe { Rc::from_raw(ptr) });
+        let cell = task_state.into_inner();
+        drop(abandoned);
+        waker.wake();
+        task_state = cell.borrow_mut();
     }
     task_state
 }
@@ -556,6 +599,31 @@ impl Runtime {
         // dropping `old_state`, because arbitrary Drop code may re-enter
         // TaskState::get().
         let mut task_state = TaskState::get();
+        BUFFER_SENDS.with_borrow(|sends| {
+            for (_, completion) in sends.iter() {
+                completion.cancel(&mut task_state);
+            }
+        });
+        while BUFFER_SENDS.with_borrow(|sends| {
+            sends.iter().any(|(_, completion)| {
+                completion
+                    .state
+                    .use_mut(|state| matches!(state, CompletionState::Submitted { .. }))
+            })
+        }) {
+            task_state = submit_and_complete_io(task_state, false, false);
+        }
+        task_state = submit_and_complete_io(task_state, true, false);
+        // Closing the ring can lose notifications. Unconsumed raw Rc references
+        // retain those completions and buffers rather than free memory still in use.
+        BUFFER_SENDS.with_borrow_mut(|sends| {
+            for (_, completion) in sends.drain() {
+                let CompletionResources::Buffer(buffer) = &completion.owned_resources else {
+                    unreachable!()
+                };
+                buffer.submission.set(None);
+            }
+        });
         let old_state = std::mem::take(&mut *task_state);
         drop(task_state);
         drop(old_state);

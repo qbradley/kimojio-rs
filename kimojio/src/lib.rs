@@ -100,6 +100,9 @@ use crate::configuration::BusyPoll;
 
 pub use kimojio_macros::{main, test};
 
+/// An I/O result and its original buffer, including when the operation fails.
+pub type BufferResult<T, B> = (Result<T, Errno>, B);
+
 enum CompletionState {
     /// The future is created but SQE is not yet submitted to the kernel
     Idle {
@@ -113,8 +116,13 @@ enum CompletionState {
     Submitted {
         waker: Waker,
         activity_id: Uuid,
-        tag: u32,
         canceled: bool,
+    },
+    /// SEND_ZC has a result, but the kernel still holds the buffer.
+    AwaitingNotification {
+        result: Result<u32, Errno>,
+        waker: Waker,
+        activity_id: Uuid,
     },
     /// The I/O is completed
     Completed {
@@ -138,11 +146,18 @@ pub(crate) struct Completion {
 #[allow(dead_code)]
 enum CompletionResources {
     None,
+    Buffer(CompletionBuffer),
     CloseFd(std::cell::Cell<Option<OwnedFd>>),
     Timespec(rustix_uring::types::Timespec),
     Box(Box<dyn std::any::Any>),
     Rc(Rc<dyn std::any::Any>),
     InlineBuffer([u8; 8]),
+}
+
+struct CompletionBuffer {
+    owner: std::cell::RefCell<Option<Box<dyn std::any::Any>>>,
+    abandoned: std::cell::Cell<bool>,
+    submission: std::cell::Cell<Option<Index>>,
 }
 
 impl Completion {
@@ -180,7 +195,9 @@ impl Completion {
                     false
                 }
             }
-            CompletionState::Terminated | CompletionState::Completed { .. } => false,
+            CompletionState::AwaitingNotification { .. }
+            | CompletionState::Terminated
+            | CompletionState::Completed { .. } => false,
         });
 
         if should_cancel {
