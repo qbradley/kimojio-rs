@@ -4,9 +4,9 @@
 //! and write to a stream. It is useful for creating generic
 //! I/O code that is agnostic to the underlying transport.
 
-use std::{future::Future, io::IoSlice, time::Instant};
+use std::{future::Future, io::IoSlice, num::NonZeroUsize, time::Instant};
 
-use crate::{Errno, OwnedFd, operations, try_clone_owned_fd};
+use crate::{Errno, OrderedWriter, OwnedFd, operations, try_clone_owned_fd};
 
 /// A trait for asynchronous reading from a stream.
 ///
@@ -89,6 +89,18 @@ pub struct OwnedFdStreamRead {
 /// The write half of an `OwnedFdStream` after splitting.
 pub struct OwnedFdStreamWrite {
     fd: Option<OwnedFd>,
+}
+
+impl OwnedFdStreamWrite {
+    /// Gives an ordered writer exclusive use of this stream's write half.
+    ///
+    /// Returns `PIPE` if the write half has already been closed.
+    pub fn into_ordered_writer<B: AsRef<[u8]> + 'static>(
+        self,
+        backlog: NonZeroUsize,
+    ) -> Result<OrderedWriter<B>, Errno> {
+        Ok(OrderedWriter::new(self.fd.ok_or(Errno::PIPE)?, backlog))
+    }
 }
 
 /// A stream wrapper around an owned file descriptor.

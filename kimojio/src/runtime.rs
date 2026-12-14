@@ -162,7 +162,7 @@ pub(super) unsafe fn process_cqe(
         }
     }
     if let Some(completion) = unsafe { ptr.as_ref() } {
-        let terminal = completion.state.use_mut(|state| {
+        let (waker, terminal) = completion.state.use_mut(|state| {
             let (waker, activity_id, result) =
                 match std::mem::replace(state, CompletionState::Terminated) {
                     CompletionState::Submitted {
@@ -176,14 +176,19 @@ pub(super) unsafe fn process_cqe(
                             result = Err(Errno::TIME);
                         }
                         if flags.contains(Flags::MORE) {
+                            let wake_on_primary = matches!(
+                                &completion.owned_resources,
+                                CompletionResources::Buffer(buffer) if buffer.wake_on_primary.get()
+                            );
+                            let primary_waker = wake_on_primary.then(|| waker.clone());
                             *state = CompletionState::AwaitingNotification {
                                 result,
-                                waker,
+                                waker: Some(waker),
                                 activity_id,
                             };
-                            return None;
+                            return (primary_waker, None);
                         }
-                        (waker, activity_id, result)
+                        (Some(waker), activity_id, result)
                     }
                     CompletionState::AwaitingNotification {
                         result,
@@ -200,10 +205,14 @@ pub(super) unsafe fn process_cqe(
                 #[cfg(feature = "io_uring_cmd")]
                 big_cqe,
             };
-            Some((waker, activity_id, result))
+            (waker, Some((activity_id, result)))
         });
-        let Some((waker, activity_id, result)) = terminal else {
-            // MORE retains the original raw Rc and the operation's in-flight count.
+        let Some((activity_id, result)) = terminal else {
+            if let Some(waker) = waker {
+                let cell = task_state.into_inner();
+                waker.wake();
+                task_state = cell.borrow_mut();
+            }
             return task_state;
         };
 
@@ -231,7 +240,9 @@ pub(super) unsafe fn process_cqe(
         task_state.return_completion(unsafe { Rc::from_raw(ptr) });
         let cell = task_state.into_inner();
         drop(abandoned);
-        waker.wake();
+        if let Some(waker) = waker {
+            waker.wake();
+        }
         task_state = cell.borrow_mut();
     }
     task_state
