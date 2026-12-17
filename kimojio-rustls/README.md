@@ -31,8 +31,26 @@ roots, certificates, ALPN, and protocol versions.
 `TlsStream::client` and `TlsStream::server` take a connected socket and
 finish the handshake before returning. `HandshakeError` distinguishes a
 transport failure from a rustls error. Call `split()` to run the two halves
-independently. Each half reserves 65 KiB for ciphertext. Rustls owns its
-record buffers separately.
+independently. Use the default server setting `max_early_data_size = 0`.
+The stream does not deliver 0-RTT data. If rustls accepts early data, the
+handshake fails instead of silently discarding the bytes.
+
+## Buffer ownership
+
+Each half starts with a 65 KiB wire buffer. The unbuffered rustls API
+processes incoming records in the buffer that io_uring filled. This skips
+the copy into rustls's buffered input queue. A short application read
+keeps the remaining plaintext for the next read.
+
+Rustls can retain offsets into an incomplete handshake message, even
+after the initial handshake. The driver saves the unfinished prefix so
+the writer can use rustls while io_uring fills the reader's buffer.
+Neither half holds a borrow of the connection across socket I/O.
+
+Ordinary writes pass the caller's slice to rustls in batches of up to
+64 KiB. Vectored writes gather short slices into reusable storage.
+The output buffer can grow when a small configured fragment size adds
+more record headers and tags than fit in the initial allocation.
 
 `shutdown()` sends `close_notify` and leaves the read half open. A bare
 transport EOF is an error. After the handshake, only the writer sends TLS

@@ -108,6 +108,151 @@ async fn both_writers_progress_while_reads_are_pending() {
 }
 
 #[kimojio::test]
+async fn write_while_a_record_is_partly_read() {
+    for version in [&version::TLS12, &version::TLS13] {
+        let (a, b) = UnixStream::pair().unwrap();
+        let (client, mut server) = pair(a.into(), b.into(), version).await;
+        let (mut reader, mut writer) = client.split().await.unwrap();
+        let message = (0..20_001).map(|n| (n % 251) as u8).collect::<Vec<_>>();
+        server.write(&message, deadline()).await.unwrap();
+        let mut received = vec![0; message.len()];
+        reader.read(&mut received[..3], deadline()).await.unwrap();
+        writer.write(b"ack", deadline()).await.unwrap();
+        let mut ack = [0; 3];
+        server.read(&mut ack, deadline()).await.unwrap();
+        assert_eq!(&ack, b"ack");
+        reader.read(&mut received[3..], deadline()).await.unwrap();
+        assert!(message == received);
+    }
+}
+
+#[kimojio::test]
+async fn fragmented_records_and_vectored_writes_preserve_order() {
+    let (a, b) = UnixStream::pair().unwrap();
+    let (mut client, mut server) = configs(&version::TLS13);
+    Arc::get_mut(&mut client).unwrap().max_fragment_size = Some(64);
+    Arc::get_mut(&mut server).unwrap().max_fragment_size = Some(64);
+    let (mut client, mut server) = try_join!(
+        TlsStream::client(
+            a.into(),
+            client,
+            "localhost".try_into().unwrap(),
+            deadline()
+        ),
+        TlsStream::server(b.into(), server, deadline())
+    )
+    .unwrap();
+    let message = (0..150_003).map(|n| (n % 251) as u8).collect::<Vec<_>>();
+    let mut parts = message.chunks(1753).map(IoSlice::new).collect::<Vec<_>>();
+    parts.insert(1, IoSlice::new(&[]));
+    let mut received = vec![0; message.len()];
+    try_join!(
+        client.writev(&mut parts, deadline()),
+        server.read(&mut received, deadline())
+    )
+    .unwrap();
+    assert!(message == received);
+}
+
+#[kimojio::test]
+async fn a_partial_session_ticket_does_not_block_writes() {
+    use std::io::{Read, Write};
+
+    let (a, mut b) = UnixStream::pair().unwrap();
+    let (client, mut server) = configs(&version::TLS13);
+    let config = Arc::get_mut(&mut server).unwrap();
+    config.max_fragment_size = Some(64);
+    config.send_tls13_tickets = 1;
+    let (sent, ready) = std::sync::mpsc::channel();
+    let peer = std::thread::spawn(move || {
+        let timeout = Some(Duration::from_secs(5));
+        b.set_read_timeout(timeout).unwrap();
+        b.set_write_timeout(timeout).unwrap();
+        let mut conn = rustls::ServerConnection::new(server).unwrap();
+        while conn.is_handshaking() {
+            while conn.wants_write() {
+                conn.write_tls(&mut b).unwrap();
+            }
+            assert_ne!(conn.read_tls(&mut b).unwrap(), 0);
+            conn.process_new_packets().unwrap();
+        }
+        let mut ticket = Vec::new();
+        while conn.wants_write() {
+            conn.write_tls(&mut ticket).unwrap();
+        }
+        // Send one complete TLS record, but not the rest of the ticket.
+        let end = 5 + usize::from(u16::from_be_bytes([ticket[3], ticket[4]]));
+        assert!(end < ticket.len());
+        b.write_all(&ticket[..end]).unwrap();
+        sent.send(()).unwrap();
+        let mut peer = rustls::StreamOwned::new(conn, b);
+        let mut buf = [0; 4];
+        peer.read_exact(&mut buf).unwrap();
+        assert_eq!(&buf, b"ping");
+        peer.sock.write_all(&ticket[end..]).unwrap();
+        peer.write_all(b"pong").unwrap();
+        peer.flush().unwrap();
+    });
+    let client = TlsStream::client(
+        a.into(),
+        client,
+        "localhost".try_into().unwrap(),
+        deadline(),
+    )
+    .await
+    .unwrap();
+    ready.recv_timeout(Duration::from_secs(5)).unwrap();
+    let (mut reader, mut writer) = client.split().await.unwrap();
+    let mut buf = [0; 4];
+    let end = Instant::now() + Duration::from_millis(20);
+    assert_eq!(reader.try_read(&mut buf, Some(end)).await, Err(Errno::TIME));
+    try_join!(
+        reader.read(&mut buf, deadline()),
+        writer.write(b"ping", deadline())
+    )
+    .unwrap();
+    assert_eq!(&buf, b"pong");
+    peer.join().unwrap();
+}
+
+#[kimojio::test]
+async fn key_update_interoperates_with_a_buffered_peer() {
+    use std::io::{Read, Write};
+
+    let (a, b) = UnixStream::pair().unwrap();
+    let (client, server) = configs(&version::TLS13);
+    let peer = std::thread::spawn(move || {
+        let timeout = Some(Duration::from_secs(5));
+        b.set_read_timeout(timeout).unwrap();
+        b.set_write_timeout(timeout).unwrap();
+        let conn = rustls::ServerConnection::new(server).unwrap();
+        let mut peer = rustls::StreamOwned::new(conn, b);
+        let mut buf = [0; 4];
+        peer.read_exact(&mut buf).unwrap();
+        assert_eq!(&buf, b"ping");
+        peer.conn.refresh_traffic_keys().unwrap();
+        peer.write_all(b"pong").unwrap();
+        peer.flush().unwrap();
+        peer.read_exact(&mut buf).unwrap();
+        assert_eq!(&buf, b"done");
+    });
+    let mut client = TlsStream::client(
+        a.into(),
+        client,
+        "localhost".try_into().unwrap(),
+        deadline(),
+    )
+    .await
+    .unwrap();
+    client.write(b"ping", deadline()).await.unwrap();
+    let mut buf = [0; 4];
+    client.read(&mut buf, deadline()).await.unwrap();
+    assert_eq!(&buf, b"pong");
+    client.write(b"done", deadline()).await.unwrap();
+    peer.join().unwrap();
+}
+
+#[kimojio::test]
 async fn clean_half_close_preserves_the_reply() {
     let (a, b) = UnixStream::pair().unwrap();
     let (mut client, mut server) = pair(a.into(), b.into(), &version::TLS13).await;
