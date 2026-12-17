@@ -216,6 +216,73 @@ async fn a_partial_session_ticket_does_not_block_writes() {
 }
 
 #[kimojio::test]
+async fn server_handshake_waits_for_its_final_flight_to_drain() {
+    use std::io::{ErrorKind, Read, Write};
+
+    let (mut a, b) = UnixStream::pair().unwrap();
+    let mut fill = b.try_clone().unwrap();
+    let (client, mut server) = configs(&version::TLS13);
+    Arc::get_mut(&mut server).unwrap().send_tls13_tickets = 1;
+    let (mut ready, blocked) = UnixStream::pair().unwrap();
+    let (drain, resume) = std::sync::mpsc::channel();
+    let peer = std::thread::spawn(move || {
+        let timeout = Duration::from_secs(5);
+        a.set_read_timeout(Some(timeout)).unwrap();
+        a.set_write_timeout(Some(timeout)).unwrap();
+        let mut conn =
+            rustls::ClientConnection::new(client, "localhost".try_into().unwrap()).unwrap();
+        while conn.is_handshaking() {
+            while conn.wants_write() {
+                conn.write_tls(&mut a).unwrap();
+            }
+            assert_ne!(conn.read_tls(&mut a).unwrap(), 0);
+            conn.process_new_packets().unwrap();
+        }
+
+        // The server is waiting for Finished. Occupy its send queue before
+        // releasing Finished, leaving no room for even a single ticket.
+        fill.set_nonblocking(true).unwrap();
+        let mut padding = 0u64;
+        loop {
+            match fill.write(&[0; 8192]) {
+                Ok(n) if n > 0 => padding += n as u64,
+                Err(e) if e.kind() == ErrorKind::WouldBlock => break,
+                other => panic!("filling socket: {other:?}"),
+            }
+        }
+        fill.set_nonblocking(false).unwrap();
+        drop(fill);
+        while conn.wants_write() {
+            conn.write_tls(&mut a).unwrap();
+        }
+        ready.write_all(&[1]).unwrap();
+        resume.recv_timeout(timeout).unwrap();
+
+        let mut prefix = (&mut a).take(padding);
+        assert_eq!(
+            std::io::copy(&mut prefix, &mut std::io::sink()).unwrap(),
+            padding
+        );
+        while conn.read_tls(&mut a).unwrap() != 0 {
+            conn.process_new_packets().unwrap();
+        }
+        assert_eq!(conn.tls13_tickets_received(), 1);
+    });
+
+    let mut accept = pin!(TlsStream::server(b.into(), server, deadline()));
+    let mut signal = [0];
+    let wait = kimojio::operations::read_with_deadline(&blocked, &mut signal, deadline());
+    assert!(matches!(
+        futures::future::select(accept.as_mut(), pin!(wait)).await,
+        futures::future::Either::Right((Ok(1), _))
+    ));
+    assert!(futures::poll!(accept.as_mut()).is_pending());
+    drain.send(()).unwrap();
+    drop(accept.await.unwrap()); // No subsequent TLS write can flush a deferred ticket.
+    peer.join().unwrap();
+}
+
+#[kimojio::test]
 async fn key_update_interoperates_with_a_buffered_peer() {
     use std::io::{Read, Write};
 
@@ -296,6 +363,19 @@ async fn cancelled_backpressured_write_cannot_skip_records() {
         read.await,
         Ok(_) | Err(Errno::TIME | Errno::TIMEDOUT)
     ));
+}
+
+#[kimojio::test]
+async fn dropping_a_pending_socket_read_closes_the_writer() {
+    let (a, b) = UnixStream::pair().unwrap();
+    let (client, _server) = pair(a.into(), b.into(), &version::TLS12).await;
+    let (mut reader, mut writer) = client.split().await.unwrap();
+    let mut buf = [0];
+    {
+        let mut read = pin!(reader.try_read(&mut buf, deadline()));
+        assert!(futures::poll!(read.as_mut()).is_pending());
+    }
+    assert_eq!(writer.write(b"next", deadline()).await, Err(Errno::PIPE));
 }
 
 #[kimojio::test]

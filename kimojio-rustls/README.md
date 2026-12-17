@@ -53,9 +53,11 @@ The output buffer can grow when a small configured fragment size adds
 more record headers and tags than fit in the initial allocation.
 
 `shutdown()` sends `close_notify` and leaves the read half open. A bare
-transport EOF is an error. After the handshake, only the writer sends TLS
-records. Rustls queues a requested key update for the next write. A fatal
-read error closes the connection without waiting to send an alert.
+transport EOF is an error. If rustls requests an explicit transmission,
+the driver finishes the current write batch, sends the control records,
+then acknowledges them to rustls before the next batch. Ordinary reads
+do not wait for writes. Rustls queues a requested key update for the next
+write. A fatal read error closes the connection without waiting to send an alert.
 
 An idle read can resume after its deadline expires. Dropping a pending
 socket operation closes both halves because its byte count is unknown.
