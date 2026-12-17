@@ -43,7 +43,7 @@ pub(super) struct Session {
 
 struct Output {
     active: AsyncLock<()>,
-    flight_sent: AsyncEvent,
+    flight_released: AsyncEvent,
 }
 
 impl Output {
@@ -56,7 +56,7 @@ impl Output {
         guard: AbortOnDrop<'_>,
         deadline: Option<Instant>,
     ) -> Result<(), TlsError> {
-        self.flight_sent.reset();
+        self.flight_released.reset();
         let _active = self
             .active
             .lock_with_deadline(deadline)
@@ -71,21 +71,21 @@ impl Output {
                 other => other,
             })?;
         tls.borrow_mut().transmitted()?;
-        self.flight_sent.set();
+        self.flight_released.set();
         guard.complete();
         Ok(())
     }
 
     fn disconnect(&self) {
-        self.flight_sent.set();
+        self.flight_released.set();
     }
 
-    async fn reserve_batch(
+    async fn lock_batch(
         &self,
         deadline: Option<Instant>,
     ) -> Result<AsyncLockRef<'_, ()>, TlsError> {
-        if !self.flight_sent.is_set() {
-            self.flight_sent.wait_with_deadline(deadline).await?;
+        if !self.flight_released.is_set() {
+            self.flight_released.wait_with_deadline(deadline).await?;
         }
         self.active
             .try_lock()
@@ -141,9 +141,13 @@ pub(crate) enum Outbound<'a> {
 
 enum Inbound {
     Continue,
+    Flush(Vec<u8>),
+    Progress(InputProgress),
+}
+
+enum InputProgress {
     Plaintext(usize),
     NeedInput,
-    Flush(Vec<u8>),
     Eof,
 }
 
@@ -201,11 +205,12 @@ impl Driver {
             ),
         }?;
         match &progress {
-            Inbound::NeedInput | Inbound::Flush(_) => {
+            Inbound::Progress(InputProgress::NeedInput) | Inbound::Flush(_) => {
                 self.prefix
                     .extend_from_slice(&input.wire[input.available.clone()]);
             }
-            Inbound::Continue | Inbound::Plaintext(_) | Inbound::Eof => {}
+            Inbound::Continue
+            | Inbound::Progress(InputProgress::Plaintext(_) | InputProgress::Eof) => {}
         }
         Ok(progress)
     }
@@ -292,7 +297,7 @@ fn receive_records<D>(
             Ok(if used == 0 {
                 Inbound::Continue
             } else {
-                Inbound::Plaintext(used)
+                Inbound::Progress(InputProgress::Plaintext(used))
             })
         }
         ConnectionState::EncodeTlsData(encode) => {
@@ -301,9 +306,11 @@ fn receive_records<D>(
         }
         ConnectionState::TransmitTlsData(_) => Ok(Inbound::Flush(std::mem::take(flight))),
         ConnectionState::WriteTraffic(_) | ConnectionState::BlockedHandshake => {
-            Ok(Inbound::NeedInput)
+            Ok(Inbound::Progress(InputProgress::NeedInput))
         }
-        ConnectionState::Closed | ConnectionState::PeerClosed => Ok(Inbound::Eof),
+        ConnectionState::Closed | ConnectionState::PeerClosed => {
+            Ok(Inbound::Progress(InputProgress::Eof))
+        }
         _ => Err(TlsError::UnexpectedState("receiving records")),
     }
 }
@@ -352,7 +359,7 @@ impl Session {
             }),
             output: Output {
                 active: AsyncLock::new(()),
-                flight_sent: AsyncEvent::with_state(true),
+                flight_released: AsyncEvent::with_state(true),
             },
             socket: RefCell::new(Some(Rc::new(fd))),
         }
@@ -385,32 +392,42 @@ impl Session {
         })
     }
 
-    /// `None` requests a socket refill. `Some(n)` reports plaintext delivered
-    /// by this call. `Some(0)` marks authenticated EOF, which `input.eof`
-    /// remembers for subsequent reads, including after the handshake.
+    /// A disconnect also releases the flight, so check liveness after waiting.
+    async fn reserve_batch(
+        &self,
+        deadline: Option<Instant>,
+    ) -> Result<AsyncLockRef<'_, ()>, TlsError> {
+        let batch = self.output.lock_batch(deadline).await?;
+        if self.socket.borrow().is_none() {
+            return Err(TlsError::Closed);
+        }
+        Ok(batch)
+    }
+
+    /// Drive control traffic and remember authenticated EOF across reads and handshake.
     async fn advance_input(
         &self,
         fd: &TcpStream,
         input: &mut Input,
         mut delivery: Delivery<'_>,
         deadline: Option<Instant>,
-    ) -> Result<Option<usize>, TlsError> {
+    ) -> Result<InputProgress, TlsError> {
         loop {
             let progress = self.tls.borrow_mut().ingest(input, &mut delivery)?;
             match progress {
                 Inbound::Continue => continue,
-                Inbound::Plaintext(n) => return Ok(Some(n)),
-                Inbound::Eof => {
-                    input.eof = true;
-                    return Ok(Some(0));
+                Inbound::Progress(progress) => {
+                    if matches!(progress, InputProgress::Eof) {
+                        input.eof = true;
+                    }
+                    return Ok(progress);
                 }
-                Inbound::NeedInput => return Ok(None),
                 Inbound::Flush(flight) => {
                     self.output
                         .send_flight(fd, &flight, &self.tls, self.abort_on_drop(), deadline)
                         .await?;
                     if let Some(n) = delivery.drain(input) {
-                        return Ok(Some(n));
+                        return Ok(InputProgress::Plaintext(n));
                     }
                 }
             }
@@ -425,18 +442,21 @@ impl Session {
         let fd = self.socket()?;
         loop {
             check_deadline(deadline)?;
-            if let Err(error) = self
+            let progress = match self
                 .advance_input(&fd, input, Delivery::BufferOnly, deadline)
                 .await
             {
-                let alert = self.tls.borrow_mut().take_alert();
-                let _ = send(&fd, &alert, deadline).await;
-                return Err(error);
-            }
+                Ok(progress) => progress,
+                Err(error) => {
+                    let alert = self.tls.borrow_mut().take_alert();
+                    let _ = send(&fd, &alert, deadline).await;
+                    return Err(error);
+                }
+            };
             if !self.tls.borrow().connection.common().is_handshaking() {
                 return Ok(());
             }
-            if input.eof {
+            if matches!(progress, InputProgress::Eof) {
                 return Err(TlsError::Closed);
             }
             input.refill(self, &fd, deadline).await?;
@@ -450,10 +470,7 @@ impl Write<'_> {
         record: Outbound<'_>,
         wire: &mut Vec<u8>,
     ) -> Result<(), TlsError> {
-        let _output = self.session.output.reserve_batch(self.deadline).await?;
-        if self.session.socket.borrow().is_none() {
-            return Err(TlsError::Closed);
-        }
+        let _output = self.session.reserve_batch(self.deadline).await?;
         let n = self.session.tls.borrow_mut().encode(record, wire)?;
         send(&self.fd, &wire[..n], self.deadline).await
     }
@@ -495,13 +512,16 @@ impl Input {
             return Ok(0);
         }
         loop {
-            if !self.available.is_empty()
-                && let Some(n) = session
+            if !self.available.is_empty() {
+                match session
                     .advance_input(&fd, self, Delivery::Deliver(dst), deadline)
                     .await
                     .inspect_err(|_| session.disconnect())?
-            {
-                return Ok(n);
+                {
+                    InputProgress::Plaintext(n) => return Ok(n),
+                    InputProgress::Eof => return Ok(0),
+                    InputProgress::NeedInput => {}
+                }
             }
             self.refill(session, &fd, deadline).await?;
             check_deadline(deadline)?;
@@ -587,10 +607,17 @@ mod tests {
             TcpStream::from(OwnedFd::from(socket)),
         );
         let deadline = Some(kimojio::clock_now() + Duration::from_millis(20));
-        let error = session
-            .handshake(&mut Input::new(), deadline)
-            .await
-            .unwrap_err();
+        let mut input = Input::new();
+        let mut handshake = std::pin::pin!(session.handshake(&mut input, deadline));
+        assert!(futures::poll!(&mut handshake).is_pending());
+        let write = session
+            .begin_write(Some(kimojio::clock_now() + Duration::from_secs(5)))
+            .unwrap();
+        let mut wire = Vec::new();
+        let mut batch = std::pin::pin!(write.transmit(Outbound::Application(b"queued"), &mut wire));
+        assert!(futures::poll!(&mut batch).is_pending());
+        let error = handshake.await.unwrap_err();
+        assert!(matches!(batch.await, Err(TlsError::Closed)));
         assert!(matches!(session.begin_write(None), Err(TlsError::Closed)));
         error
     }

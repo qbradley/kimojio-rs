@@ -67,6 +67,20 @@ fn deadline() -> Option<Instant> {
     Some(Instant::now() + Duration::from_secs(5))
 }
 
+fn handshake_leaving_final_output_queued<D: rustls::SideData>(
+    conn: &mut rustls::ConnectionCommon<D>,
+    socket: &mut UnixStream,
+) {
+    while conn.is_handshaking() {
+        while conn.wants_write() {
+            conn.write_tls(socket).unwrap();
+        }
+        assert_ne!(conn.read_tls(socket).unwrap(), 0);
+        conn.process_new_packets().unwrap();
+    }
+    assert!(conn.wants_write());
+}
+
 async fn pair(
     a: OwnedFd,
     b: OwnedFd,
@@ -169,13 +183,7 @@ async fn a_partial_session_ticket_does_not_block_writes() {
         b.set_read_timeout(timeout).unwrap();
         b.set_write_timeout(timeout).unwrap();
         let mut conn = rustls::ServerConnection::new(server).unwrap();
-        while conn.is_handshaking() {
-            while conn.wants_write() {
-                conn.write_tls(&mut b).unwrap();
-            }
-            assert_ne!(conn.read_tls(&mut b).unwrap(), 0);
-            conn.process_new_packets().unwrap();
-        }
+        handshake_leaving_final_output_queued(&mut conn, &mut b);
         let mut ticket = Vec::new();
         while conn.wants_write() {
             conn.write_tls(&mut ticket).unwrap();
@@ -274,13 +282,7 @@ async fn server_handshake_waits_for_its_final_flight_to_drain() {
         a.set_write_timeout(Some(timeout)).unwrap();
         let mut conn =
             rustls::ClientConnection::new(client, "localhost".try_into().unwrap()).unwrap();
-        while conn.is_handshaking() {
-            while conn.wants_write() {
-                conn.write_tls(&mut a).unwrap();
-            }
-            assert_ne!(conn.read_tls(&mut a).unwrap(), 0);
-            conn.process_new_packets().unwrap();
-        }
+        handshake_leaving_final_output_queued(&mut conn, &mut a);
 
         // The server is waiting for Finished. Occupy its send queue before
         // releasing Finished, leaving no room for even a single ticket.
