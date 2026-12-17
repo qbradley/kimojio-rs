@@ -16,7 +16,7 @@ Key characteristics:
 - Consistent task scheduling overhead.
 - Asynchronous disk I/O via io_uring.
 - Explicit control over concurrency and load balancing.
-- No locks, atomics, or other thread synchronization
+- No locks, atomics, or other thread synchronization for default task-state lookup.
 
 ## Getting Started
 
@@ -50,6 +50,26 @@ async fn main() -> Result<(), Errno> {
     operations::close(fd).await?;
     Ok(())
 }
+```
+
+## Experimental per-CPU task state
+
+Kimojio uses thread-local task state by default. With `features = ["per-cpu"]`,
+the first task-state access pins the thread to a free CPU in its affinity mask.
+The thread keeps that CPU until it exits, even after `block_on` returns.
+Do not change its affinity. A child thread inherits the pinned mask, so give
+it a different CPU before starting another runtime. Initialization panics if
+pinning fails or no CPU in the mask is free.
+
+`kimojio::current_cpu_id()` works with either configuration. It reads glibc's
+rseq CPU ID on Linux x86-64 when available. It falls back to `sched_getcpu`
+on musl, other architectures, and systems without active rseq.
+
+Compare both paths on the same allowed CPU. Replace `7` as needed.
+
+```sh
+taskset -c 7 cargo bench -p kimojio --bench task_state
+taskset -c 7 cargo bench -p kimojio --bench task_state --features per-cpu
 ```
 
 ## Contributing

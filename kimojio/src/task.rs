@@ -533,6 +533,10 @@ pub struct TaskState {
     pub(crate) clock: Option<crate::virtual_clock::VirtualClockState>,
 }
 
+#[cfg(feature = "per-cpu")]
+mod per_cpu;
+
+#[cfg(not(feature = "per-cpu"))]
 thread_local! {
     static TASK_STATE: TaskStateCell = TaskStateCell::new(TaskState::default());
 }
@@ -574,6 +578,7 @@ impl TaskState {
         self.fault = Some((operation, fault));
     }
 
+    #[cfg(not(feature = "per-cpu"))]
     pub fn get() -> TaskStateCellRef<'static> {
         let task_state = TASK_STATE.with(|task_state| task_state as *const TaskStateCell);
         // SAFETY: although thread locals are not actually static, we can
@@ -581,6 +586,12 @@ impl TaskState {
         // run after their thread is gone.
         let task_state = unsafe { &*task_state };
         task_state.borrow_mut()
+    }
+
+    /// Pins the calling thread on first use. Do not change its affinity afterwards.
+    #[cfg(feature = "per-cpu")]
+    pub fn get() -> TaskStateCellRef<'static> {
+        per_cpu::current().borrow_mut()
     }
 
     #[inline(always)]
