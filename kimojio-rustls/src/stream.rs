@@ -17,7 +17,7 @@ use std::sync::Arc;
 use std::time::Instant;
 
 const BATCH: usize = 64 * 1024;
-const WIRE_CAPACITY: usize = BATCH + 1024;
+const INITIAL_OUTPUT_CAPACITY: usize = BATCH + 1024;
 
 /// A handshaken TLS socket local to one Kimojio executor. Splitting permits one
 /// concurrent reader and writer without serializing their socket operations.
@@ -88,10 +88,9 @@ impl TlsStream {
         connection: Connection,
         deadline: Option<Instant>,
     ) -> Result<Self, HandshakeError> {
-        let fd = Rc::new(TcpStream::from(fd));
-        let shared = Rc::new(Session::new(connection, Rc::clone(&fd)));
+        let shared = Rc::new(Session::new(connection, TcpStream::from(fd)));
         let mut input = Input::new();
-        shared.handshake(&fd, &mut input, deadline).await?;
+        shared.handshake(&mut input, deadline).await?;
         Ok(Self {
             rx: TlsReadHalf {
                 shared: Rc::clone(&shared),
@@ -100,7 +99,7 @@ impl TlsStream {
             tx: TlsWriteHalf {
                 shared,
                 // Room for record headers and authentication tags in a batch.
-                wire: vec![0; WIRE_CAPACITY],
+                wire: vec![0; INITIAL_OUTPUT_CAPACITY],
                 gathered: Vec::new(),
                 shutdown: false,
             },
@@ -170,12 +169,7 @@ impl AsyncStreamWrite for TlsWriteHalf {
         if self.shutdown {
             return Err(Errno::PIPE);
         }
-        let fd = self.shared.socket()?;
-        check_deadline(deadline)?;
-        // Once any plaintext is accepted, a write-all error cannot describe
-        // which prefix reached the peer. Never allow a retry on that session.
-        let shared = &*self.shared;
-        let guard = shared.abort_on_drop();
+        let write = self.shared.begin_write(deadline)?;
         loop {
             IoSlice::advance_slices(&mut buffers, 0);
             if buffers.is_empty() {
@@ -198,33 +192,22 @@ impl AsyncStreamWrite for TlsWriteHalf {
                 &self.gathered
             };
             let consumed = plaintext.len();
-            shared
-                .transmit(
-                    &fd,
-                    Outbound::Application(plaintext),
-                    &mut self.wire,
-                    deadline,
-                )
+            write
+                .transmit(Outbound::Application(plaintext), &mut self.wire)
                 .await?;
             IoSlice::advance_slices(&mut buffers, consumed);
         }
-        guard.complete();
+        write.complete();
         Ok(())
     }
 
     async fn shutdown(&mut self) -> Result<(), Errno> {
-        let fd = self.shared.socket()?;
-        if self.shutdown {
-            return Ok(());
+        let write = self.shared.begin_write(None)?;
+        if !self.shutdown {
+            write.shutdown(&mut self.wire).await?;
+            self.shutdown = true;
         }
-        let shared = &*self.shared;
-        let guard = shared.abort_on_drop();
-        shared
-            .transmit(&fd, Outbound::CloseNotify, &mut self.wire, None)
-            .await?;
-        operations::shutdown(&*fd, libc::SHUT_WR).await?;
-        self.shutdown = true;
-        guard.complete();
+        write.complete();
         Ok(())
     }
 

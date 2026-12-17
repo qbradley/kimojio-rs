@@ -4,8 +4,8 @@
 //! The driver owns the rustls cursor and every encoded flight. Socket waits
 //! never borrow rustls. Only the holder of the output lock can finish a flight.
 
-use super::{TlsError, WIRE_CAPACITY, check_deadline, error::interruption, send};
-use kimojio::{AsyncEvent, AsyncLock, operations};
+use super::{TlsError, check_deadline, error::interruption, send};
+use kimojio::{AsyncEvent, AsyncLock, AsyncLockRef, operations};
 use rustls::CommonState;
 use rustls::client::UnbufferedClientConnection;
 use rustls::server::UnbufferedServerConnection;
@@ -17,6 +17,9 @@ use std::net::{Shutdown, TcpStream};
 use std::ops::Range;
 use std::rc::Rc;
 use std::time::Instant;
+
+// Bound the incomplete TLS message retained across socket refills.
+const INPUT_CAPACITY: usize = 65 * 1024;
 
 pub(crate) enum Connection {
     Client(UnbufferedClientConnection),
@@ -34,9 +37,55 @@ impl Connection {
 
 pub(super) struct Session {
     tls: RefCell<Driver>,
-    output: AsyncLock<()>,
-    flight_sent: AsyncEvent,
+    output: Output,
     socket: RefCell<Option<Rc<TcpStream>>>,
+}
+
+struct Output {
+    active: AsyncLock<()>,
+    flight_sent: AsyncEvent,
+}
+
+impl Output {
+    // Reserve the next turn before waiting for the current batch to finish.
+    async fn send_flight(
+        &self,
+        fd: &TcpStream,
+        flight: &[u8],
+        tls: &RefCell<Driver>,
+        deadline: Option<Instant>,
+    ) -> Result<(), TlsError> {
+        self.flight_sent.reset();
+        let _active = self.active.lock_with_deadline(deadline).await?;
+        send(fd, flight, deadline).await?;
+        tls.borrow_mut().transmitted()?;
+        self.flight_sent.set();
+        Ok(())
+    }
+
+    fn disconnect(&self) {
+        self.flight_sent.set();
+    }
+
+    async fn reserve_batch(
+        &self,
+        deadline: Option<Instant>,
+    ) -> Result<AsyncLockRef<'_, ()>, TlsError> {
+        if !self.flight_sent.is_set() {
+            self.flight_sent.wait_with_deadline(deadline).await?;
+        }
+        self.active
+            .try_lock()
+            .ok_or(TlsError::UnexpectedState("reserving output"))
+    }
+}
+
+/// Keep one socket reference and one cancellation guard across all batches.
+pub(super) struct Write<'a> {
+    session: &'a Session,
+    fd: Rc<TcpStream>,
+    deadline: Option<Instant>,
+    guard: AbortOnDrop<'a>,
 }
 
 #[must_use]
@@ -88,6 +137,34 @@ enum Inbound {
 enum Delivery<'a> {
     BufferOnly,
     Deliver(&'a mut [u8]),
+}
+
+impl Delivery<'_> {
+    fn copy(
+        &mut self,
+        payload: &[u8],
+        used: usize,
+        flight: &[u8],
+        remainder: &mut Vec<u8>,
+    ) -> usize {
+        let n = match self {
+            Self::Deliver(dst) if flight.is_empty() => {
+                let n = payload.len().min(dst.len() - used);
+                dst[used..used + n].copy_from_slice(&payload[..n]);
+                n
+            }
+            _ => 0,
+        };
+        remainder.extend_from_slice(&payload[n..]);
+        n
+    }
+
+    fn drain(&mut self, input: &mut Input) -> Option<usize> {
+        match self {
+            Self::Deliver(dst) if !input.remainder.is_empty() => Some(input.drain(dst)),
+            _ => None,
+        }
+    }
 }
 
 impl Driver {
@@ -198,16 +275,7 @@ fn receive_records<D>(
             while let Some(record) = read.next_record() {
                 let record = record?;
                 *cursor += record.discard;
-                let mut payload = record.payload;
-                if let Delivery::Deliver(dst) = delivery
-                    && flight.is_empty()
-                {
-                    let n = payload.len().min(dst.len() - used);
-                    dst[used..used + n].copy_from_slice(&payload[..n]);
-                    used += n;
-                    payload = &payload[n..];
-                }
-                remainder.extend_from_slice(payload);
+                used += delivery.copy(record.payload, used, flight, remainder);
             }
             Ok(if used == 0 {
                 Inbound::Continue
@@ -263,20 +331,22 @@ fn encrypt<D>(
 }
 
 impl Session {
-    pub(super) fn new(connection: Connection, fd: Rc<TcpStream>) -> Self {
+    pub(super) fn new(connection: Connection, fd: TcpStream) -> Self {
         Self {
             tls: RefCell::new(Driver {
                 connection,
                 prefix: Vec::new(),
                 flight: Vec::new(),
             }),
-            output: AsyncLock::new(()),
-            flight_sent: AsyncEvent::with_state(true),
-            socket: RefCell::new(Some(fd)),
+            output: Output {
+                active: AsyncLock::new(()),
+                flight_sent: AsyncEvent::with_state(true),
+            },
+            socket: RefCell::new(Some(Rc::new(fd))),
         }
     }
 
-    pub(super) fn socket(&self) -> Result<Rc<TcpStream>, TlsError> {
+    fn socket(&self) -> Result<Rc<TcpStream>, TlsError> {
         self.socket.borrow().clone().ok_or(TlsError::Closed)
     }
 
@@ -286,47 +356,21 @@ impl Session {
 
     pub(super) fn disconnect(&self) {
         if let Some(fd) = self.socket.take() {
-            self.flight_sent.set();
+            self.output.disconnect();
             // Wake the opposite half even when it still holds an in-flight fd.
             let _ = fd.shutdown(Shutdown::Both);
         }
     }
 
-    // Finish the active batch first. Reserve the next turn before waiting
-    // so the writer cannot overtake the flight with another batch.
-    async fn send_flight(
-        &self,
-        fd: &TcpStream,
-        flight: &[u8],
-        deadline: Option<Instant>,
-    ) -> Result<(), TlsError> {
-        let guard = self.abort_on_drop();
-        self.flight_sent.reset();
-        let _output = self.output.lock_with_deadline(deadline).await?;
-        send(fd, flight, deadline).await?;
-        self.tls.borrow_mut().transmitted()?;
-        self.flight_sent.set();
-        guard.complete();
-        Ok(())
-    }
-
-    pub(crate) async fn transmit(
-        &self,
-        fd: &TcpStream,
-        record: Outbound<'_>,
-        wire: &mut Vec<u8>,
-        deadline: Option<Instant>,
-    ) -> Result<(), TlsError> {
-        if !self.flight_sent.is_set() {
-            self.flight_sent.wait_with_deadline(deadline).await?;
-            self.socket()?;
-        }
-        let _output = self
-            .output
-            .try_lock()
-            .ok_or(TlsError::UnexpectedState("reserving output"))?;
-        let n = self.tls.borrow_mut().encode(record, wire)?;
-        send(fd, &wire[..n], deadline).await
+    pub(super) fn begin_write(&self, deadline: Option<Instant>) -> Result<Write<'_>, TlsError> {
+        let fd = self.socket()?;
+        check_deadline(deadline)?;
+        Ok(Write {
+            session: self,
+            fd,
+            deadline,
+            guard: self.abort_on_drop(),
+        })
     }
 
     /// `None` requests a socket refill. `Some(n)` reports plaintext delivered
@@ -350,11 +394,13 @@ impl Session {
                 }
                 Inbound::NeedInput => return Ok(None),
                 Inbound::Flush(flight) => {
-                    self.send_flight(fd, &flight, deadline).await?;
-                    if let Delivery::Deliver(dst) = &mut delivery
-                        && !input.remainder.is_empty()
-                    {
-                        return Ok(Some(input.drain(dst)));
+                    let guard = self.abort_on_drop();
+                    self.output
+                        .send_flight(fd, &flight, &self.tls, deadline)
+                        .await?;
+                    guard.complete();
+                    if let Some(n) = delivery.drain(input) {
+                        return Ok(Some(n));
                     }
                 }
             }
@@ -363,18 +409,18 @@ impl Session {
 
     pub(super) async fn handshake(
         &self,
-        fd: &TcpStream,
         input: &mut Input,
         deadline: Option<Instant>,
     ) -> Result<(), TlsError> {
+        let fd = self.socket()?;
         loop {
             check_deadline(deadline)?;
             if let Err(error) = self
-                .advance_input(fd, input, Delivery::BufferOnly, deadline)
+                .advance_input(&fd, input, Delivery::BufferOnly, deadline)
                 .await
             {
                 let alert = self.tls.borrow_mut().take_alert();
-                let _ = send(fd, &alert, deadline).await;
+                let _ = send(&fd, &alert, deadline).await;
                 return Err(error);
             }
             if !self.tls.borrow().connection.common().is_handshaking() {
@@ -383,15 +429,40 @@ impl Session {
             if input.eof {
                 return Err(TlsError::Closed);
             }
-            input.refill(self, fd, deadline).await?;
+            input.refill(self, &fd, deadline).await?;
         }
+    }
+}
+
+impl Write<'_> {
+    pub(super) async fn transmit(
+        &self,
+        record: Outbound<'_>,
+        wire: &mut Vec<u8>,
+    ) -> Result<(), TlsError> {
+        let _output = self.session.output.reserve_batch(self.deadline).await?;
+        if self.session.socket.borrow().is_none() {
+            return Err(TlsError::Closed);
+        }
+        let n = self.session.tls.borrow_mut().encode(record, wire)?;
+        send(&self.fd, &wire[..n], self.deadline).await
+    }
+
+    pub(super) async fn shutdown(&self, wire: &mut Vec<u8>) -> Result<(), TlsError> {
+        self.transmit(Outbound::CloseNotify, wire).await?;
+        operations::shutdown(&*self.fd, libc::SHUT_WR).await?;
+        Ok(())
+    }
+
+    pub(super) fn complete(self) {
+        self.guard.complete();
     }
 }
 
 impl Input {
     pub(super) fn new() -> Self {
         Self {
-            wire: vec![0; WIRE_CAPACITY].into_boxed_slice(),
+            wire: vec![0; INPUT_CAPACITY].into_boxed_slice(),
             available: 0..0,
             remainder: Vec::new(),
             offset: 0,
@@ -407,8 +478,8 @@ impl Input {
     ) -> Result<usize, TlsError> {
         let fd = session.socket()?;
         check_deadline(deadline)?;
-        if !self.remainder.is_empty() {
-            return Ok(self.drain(dst));
+        if let Some(n) = Delivery::Deliver(dst).drain(self) {
+            return Ok(n);
         }
         if self.eof {
             return Ok(0);
