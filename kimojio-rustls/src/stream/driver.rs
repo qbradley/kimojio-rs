@@ -283,6 +283,8 @@ fn receive_records<D>(
     match status.state? {
         ConnectionState::ReadEarlyData(_) => Err(TlsError::EarlyDataUnsupported),
         ConnectionState::ReadTraffic(mut read) => {
+            // Keep plaintext buffered until the pending flight is acknowledged.
+            // The flush path drains it before requesting more input.
             let delivery = if flight.is_empty() {
                 delivery
             } else {
