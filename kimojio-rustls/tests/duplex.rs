@@ -405,6 +405,17 @@ async fn handshake_distinguishes_truncation_from_a_local_deadline() {
 }
 
 #[kimojio::test]
+async fn handshake_socket_timeout_is_a_deadline_error() {
+    let (_, server) = configs(&version::TLS13);
+    let (a, _peer) = UnixStream::pair().unwrap();
+    let end = kimojio::clock_now() + Duration::from_millis(20);
+    assert!(matches!(
+        TlsStream::server(a.into(), server, Some(end)).await,
+        Err(HandshakeError::Timeout)
+    ));
+}
+
+#[kimojio::test]
 async fn cancelled_backpressured_write_cannot_skip_records() {
     let (a, b) = UnixStream::pair().unwrap();
     let (client, _server) = pair(a.into(), b.into(), &version::TLS13).await;
@@ -438,7 +449,36 @@ async fn dropping_a_pending_socket_read_closes_the_writer() {
 }
 
 #[kimojio::test]
-async fn idle_read_obeys_its_deadline() {
+async fn partial_exact_read_timeout_closes_both_halves() {
+    let (a, b) = UnixStream::pair().unwrap();
+    let (client, mut server) = pair(a.into(), b.into(), &version::TLS13).await;
+    let (mut reader, mut writer) = client.split().await.unwrap();
+    server.write(b"ab", deadline()).await.unwrap();
+    reader.read(&mut [0], deadline()).await.unwrap();
+    let mut buf = [0; 2];
+    let end = kimojio::clock_now() + Duration::from_millis(20);
+    assert!(matches!(
+        reader.read(&mut buf, Some(end)).await,
+        Err(Errno::TIME | Errno::TIMEDOUT)
+    ));
+    assert_eq!(buf[0], b'b');
+    assert_eq!(writer.write(b"next", deadline()).await, Err(Errno::PIPE));
+    assert_eq!(reader.try_read(&mut buf, deadline()).await, Err(Errno::PIPE));
+}
+
+#[kimojio::test]
+async fn exact_read_failure_before_progress_is_terminal() {
+    let (a, b) = UnixStream::pair().unwrap();
+    let (mut client, _server) = pair(a.into(), b.into(), &version::TLS12).await;
+    assert_eq!(
+        client.read(&mut [0], Some(kimojio::clock_now())).await,
+        Err(Errno::TIMEDOUT)
+    );
+    assert_eq!(client.write(b"next", deadline()).await, Err(Errno::PIPE));
+}
+
+#[kimojio::test]
+async fn idle_try_read_can_resume_after_timeout() {
     let (a, b) = UnixStream::pair().unwrap();
     let (mut client, mut server) = pair(a.into(), b.into(), &version::TLS13).await;
     let end = Instant::now() + Duration::from_millis(20);
