@@ -4,8 +4,8 @@
 //! The driver owns the rustls cursor and every encoded flight. Socket waits
 //! never borrow rustls. Only the holder of the output lock can finish a flight.
 
-use super::{AbortOnDrop, HandshakeError, send};
-use kimojio::{AsyncEvent, AsyncLock, Errno};
+use super::{AbortOnDrop, TlsError, WIRE_CAPACITY, check_deadline, send};
+use kimojio::{AsyncEvent, AsyncLock, Errno, operations};
 use rustls::CommonState;
 use rustls::client::UnbufferedClientConnection;
 use rustls::server::UnbufferedServerConnection;
@@ -32,35 +32,6 @@ impl Connection {
     }
 }
 
-enum DriverError {
-    Tls(rustls::Error),
-    Io(Errno),
-}
-
-impl From<Errno> for DriverError {
-    fn from(error: Errno) -> Self {
-        Self::Io(error)
-    }
-}
-
-impl From<DriverError> for HandshakeError {
-    fn from(error: DriverError) -> Self {
-        match error {
-            DriverError::Tls(e) => Self::Tls(e),
-            DriverError::Io(e) => Self::Transport(e),
-        }
-    }
-}
-
-impl From<DriverError> for Errno {
-    fn from(error: DriverError) -> Self {
-        match error {
-            DriverError::Tls(_) => Self::PROTO,
-            DriverError::Io(e) => e,
-        }
-    }
-}
-
 pub(super) struct Session {
     tls: RefCell<Driver>,
     output: AsyncLock<()>,
@@ -76,8 +47,8 @@ struct Driver {
     flight: Vec<u8>,
 }
 
-#[derive(Default)]
-pub(crate) struct Input {
+pub(super) struct Input {
+    wire: Box<[u8]>,
     available: Range<usize>,
     remainder: Vec<u8>,
     offset: usize,
@@ -90,57 +61,59 @@ pub(crate) enum Outbound<'a> {
 }
 
 enum Inbound {
+    Continue,
     Plaintext(usize),
     NeedInput,
     Flush(Vec<u8>),
     Eof,
 }
 
+enum Delivery<'a> {
+    BufferOnly,
+    Deliver(&'a mut [u8]),
+}
+
 impl Driver {
     fn ingest(
         &mut self,
         input: &mut Input,
-        wire: &mut [u8],
-        dst: &mut [u8],
-    ) -> Result<Inbound, DriverError> {
+        delivery: &mut Delivery<'_>,
+    ) -> Result<Inbound, TlsError> {
         self.prefix.clear();
-        loop {
-            let incoming = &mut wire[input.available.clone()];
-            let result = match &mut self.connection {
-                Connection::Client(c) => receive_records(
-                    c.process_tls_records(incoming),
-                    input,
-                    dst,
-                    &mut self.flight,
-                ),
-                Connection::Server(s) => receive_records(
-                    s.process_tls_records(incoming),
-                    input,
-                    dst,
-                    &mut self.flight,
-                ),
-            };
-            match result? {
-                None => continue,
-                Some(progress) => {
-                    if matches!(progress, Inbound::NeedInput | Inbound::Flush(_)) {
-                        self.prefix
-                            .extend_from_slice(&wire[input.available.clone()]);
-                    }
-                    return Ok(progress);
-                }
-            }
+        let incoming = &mut input.wire[input.available.clone()];
+        let cursor = &mut input.available.start;
+        let remainder = &mut input.remainder;
+        let progress = match &mut self.connection {
+            Connection::Client(c) => receive_records(
+                c.process_tls_records(incoming),
+                cursor,
+                remainder,
+                delivery,
+                &mut self.flight,
+            ),
+            Connection::Server(s) => receive_records(
+                s.process_tls_records(incoming),
+                cursor,
+                remainder,
+                delivery,
+                &mut self.flight,
+            ),
+        }?;
+        if matches!(progress, Inbound::NeedInput | Inbound::Flush(_)) {
+            self.prefix
+                .extend_from_slice(&input.wire[input.available.clone()]);
         }
+        Ok(progress)
     }
 
-    fn encode(&mut self, record: Outbound<'_>, wire: &mut Vec<u8>) -> Result<usize, DriverError> {
+    fn encode(&mut self, record: Outbound<'_>, wire: &mut Vec<u8>) -> Result<usize, TlsError> {
         match &mut self.connection {
             Connection::Client(c) => encrypt(c.process_tls_records(&mut self.prefix), record, wire),
             Connection::Server(s) => encrypt(s.process_tls_records(&mut self.prefix), record, wire),
         }
     }
 
-    fn transmitted(&mut self) -> Result<(), DriverError> {
+    fn transmitted(&mut self) -> Result<(), TlsError> {
         match &mut self.connection {
             Connection::Client(c) => acknowledge(c.process_tls_records(&mut self.prefix)),
             Connection::Server(s) => acknowledge(s.process_tls_records(&mut self.prefix)),
@@ -167,76 +140,81 @@ impl Driver {
     }
 }
 
-fn append_alert<D>(status: UnbufferedStatus<'_, '_, D>, flight: &mut Vec<u8>) -> Result<(), Errno> {
-    match status.state {
-        Ok(ConnectionState::EncodeTlsData(encode)) => append(encode, flight),
-        _ => Err(Errno::PROTO),
+fn append_alert<D>(
+    status: UnbufferedStatus<'_, '_, D>,
+    flight: &mut Vec<u8>,
+) -> Result<(), TlsError> {
+    match status.state? {
+        ConnectionState::EncodeTlsData(encode) => Ok(append(encode, flight)?),
+        _ => Err(TlsError::UnexpectedState("encoding an alert")),
     }
 }
 
-fn append<D>(mut encode: EncodeTlsData<'_, D>, flight: &mut Vec<u8>) -> Result<(), Errno> {
+fn append<D>(mut encode: EncodeTlsData<'_, D>, flight: &mut Vec<u8>) -> Result<(), EncodeError> {
     let start = flight.len();
     match encode.encode(&mut []) {
         Err(EncodeError::InsufficientSize(size)) => {
             flight.resize(start + size.required_size, 0);
-            encode
-                .encode(&mut flight[start..])
-                .map_err(|_| Errno::PROTO)?;
+            encode.encode(&mut flight[start..])?;
         }
         Ok(_) => {}
-        Err(_) => return Err(Errno::PROTO),
+        Err(error) => return Err(error),
     }
     Ok(())
 }
 
 fn receive_records<D>(
     status: UnbufferedStatus<'_, '_, D>,
-    input: &mut Input,
-    dst: &mut [u8],
+    cursor: &mut usize,
+    remainder: &mut Vec<u8>,
+    delivery: &mut Delivery<'_>,
     flight: &mut Vec<u8>,
-) -> Result<Option<Inbound>, DriverError> {
-    input.available.start += status.discard;
-    match status.state.map_err(DriverError::Tls)? {
-        ConnectionState::ReadEarlyData(_) => Err(Errno::NOTSUP.into()),
+) -> Result<Inbound, TlsError> {
+    *cursor += status.discard;
+    match status.state? {
+        ConnectionState::ReadEarlyData(_) => Err(TlsError::EarlyDataUnsupported),
         ConnectionState::ReadTraffic(mut read) => {
             let mut used = 0;
             while let Some(record) = read.next_record() {
-                let record = record.map_err(DriverError::Tls)?;
-                input.available.start += record.discard;
-                let n = if flight.is_empty() {
-                    record.payload.len().min(dst.len() - used)
-                } else {
-                    0
-                };
-                dst[used..used + n].copy_from_slice(&record.payload[..n]);
-                used += n;
-                input.remainder.extend_from_slice(&record.payload[n..]);
+                let record = record?;
+                *cursor += record.discard;
+                let mut payload = record.payload;
+                if let Delivery::Deliver(dst) = delivery
+                    && flight.is_empty()
+                {
+                    let n = payload.len().min(dst.len() - used);
+                    dst[used..used + n].copy_from_slice(&payload[..n]);
+                    used += n;
+                    payload = &payload[n..];
+                }
+                remainder.extend_from_slice(payload);
             }
-            Ok((used != 0).then_some(Inbound::Plaintext(used)))
+            Ok(if used == 0 {
+                Inbound::Continue
+            } else {
+                Inbound::Plaintext(used)
+            })
         }
         ConnectionState::EncodeTlsData(encode) => {
             append(encode, flight)?;
-            Ok(None)
+            Ok(Inbound::Continue)
         }
-        ConnectionState::TransmitTlsData(_) => Ok(Some(Inbound::Flush(std::mem::take(flight)))),
+        ConnectionState::TransmitTlsData(_) => Ok(Inbound::Flush(std::mem::take(flight))),
         ConnectionState::WriteTraffic(_) | ConnectionState::BlockedHandshake => {
-            Ok(Some(Inbound::NeedInput))
+            Ok(Inbound::NeedInput)
         }
-        ConnectionState::Closed | ConnectionState::PeerClosed => {
-            input.eof = true;
-            Ok(Some(Inbound::Eof))
-        }
-        _ => Err(Errno::PROTO.into()),
+        ConnectionState::Closed | ConnectionState::PeerClosed => Ok(Inbound::Eof),
+        _ => Err(TlsError::UnexpectedState("receiving records")),
     }
 }
 
-fn acknowledge<D>(status: UnbufferedStatus<'_, '_, D>) -> Result<(), DriverError> {
-    match status.state.map_err(DriverError::Tls)? {
+fn acknowledge<D>(status: UnbufferedStatus<'_, '_, D>) -> Result<(), TlsError> {
+    match status.state? {
         ConnectionState::TransmitTlsData(tx) if status.discard == 0 => {
             tx.done();
             Ok(())
         }
-        _ => Err(Errno::PROTO.into()),
+        _ => Err(TlsError::UnexpectedState("acknowledging a control flight")),
     }
 }
 
@@ -244,11 +222,11 @@ fn encrypt<D>(
     status: UnbufferedStatus<'_, '_, D>,
     record: Outbound<'_>,
     wire: &mut Vec<u8>,
-) -> Result<usize, DriverError> {
-    let mut write = match status.state.map_err(DriverError::Tls)? {
+) -> Result<usize, TlsError> {
+    let mut write = match status.state? {
         ConnectionState::WriteTraffic(write) if status.discard == 0 => write,
-        ConnectionState::Closed | ConnectionState::PeerClosed => return Err(Errno::PIPE.into()),
-        _ => return Err(Errno::PROTO.into()),
+        ConnectionState::Closed | ConnectionState::PeerClosed => return Err(TlsError::Closed),
+        _ => return Err(TlsError::UnexpectedState("encrypting a record")),
     };
     let mut seal = |out: &mut [u8]| match record {
         Outbound::Application(bytes) => write.encrypt(bytes, out),
@@ -258,9 +236,9 @@ fn encrypt<D>(
         Ok(n) => Ok(n),
         Err(EncryptError::InsufficientSize(size)) => {
             wire.resize(size.required_size, 0);
-            Ok(seal(wire).map_err(|_| Errno::PROTO)?)
+            Ok(seal(wire)?)
         }
-        Err(EncryptError::EncryptExhausted) => Err(Errno::PIPE.into()),
+        Err(error) => Err(error.into()),
     }
 }
 
@@ -278,8 +256,8 @@ impl Session {
         }
     }
 
-    pub(super) fn socket(&self) -> Result<Rc<TcpStream>, Errno> {
-        self.socket.borrow().clone().ok_or(Errno::PIPE)
+    pub(super) fn socket(&self) -> Result<Rc<TcpStream>, TlsError> {
+        self.socket.borrow().clone().ok_or(TlsError::Closed)
     }
 
     pub(super) fn disconnect(&self) {
@@ -297,14 +275,10 @@ impl Session {
         fd: &TcpStream,
         flight: &[u8],
         deadline: Option<Instant>,
-    ) -> Result<(), DriverError> {
+    ) -> Result<(), TlsError> {
         let mut guard = AbortOnDrop(Some(self));
         self.flight_sent.reset();
-        let _output = self
-            .output
-            .lock_with_deadline(deadline)
-            .await
-            .map_err(Errno::from)?;
+        let _output = self.output.lock_with_deadline(deadline).await?;
         send(fd, flight, deadline).await?;
         self.tls.borrow_mut().transmitted()?;
         self.flight_sent.set();
@@ -318,12 +292,15 @@ impl Session {
         record: Outbound<'_>,
         wire: &mut Vec<u8>,
         deadline: Option<Instant>,
-    ) -> Result<(), Errno> {
+    ) -> Result<(), TlsError> {
         if !self.flight_sent.is_set() {
             self.flight_sent.wait_with_deadline(deadline).await?;
             self.socket()?;
         }
-        let _output = self.output.try_lock().ok_or(Errno::PIPE)?;
+        let _output = self
+            .output
+            .try_lock()
+            .ok_or(TlsError::UnexpectedState("reserving output"))?;
         let n = self.tls.borrow_mut().encode(record, wire)?;
         send(fd, &wire[..n], deadline).await
     }
@@ -332,81 +309,122 @@ impl Session {
         &self,
         fd: &TcpStream,
         input: &mut Input,
-        wire: &mut [u8],
-        dst: &mut [u8],
+        mut delivery: Delivery<'_>,
         deadline: Option<Instant>,
-    ) -> Result<Option<usize>, DriverError> {
+    ) -> Result<Option<usize>, TlsError> {
         loop {
-            let progress = self.tls.borrow_mut().ingest(input, wire, dst)?;
+            let progress = self.tls.borrow_mut().ingest(input, &mut delivery)?;
             match progress {
+                Inbound::Continue => continue,
                 Inbound::Plaintext(n) => return Ok(Some(n)),
-                Inbound::Eof => return Ok(Some(0)),
+                Inbound::Eof => {
+                    input.eof = true;
+                    return Ok(Some(0));
+                }
                 Inbound::NeedInput => return Ok(None),
                 Inbound::Flush(flight) => self.send_flight(fd, &flight, deadline).await?,
             }
-            if !dst.is_empty() && !input.remainder.is_empty() {
+            if let Delivery::Deliver(dst) = &mut delivery
+                && !input.remainder.is_empty()
+            {
                 return Ok(Some(input.drain(dst)));
             }
         }
     }
 
-    pub(crate) async fn handshake_complete(
+    pub(super) async fn handshake(
         &self,
         fd: &TcpStream,
         input: &mut Input,
-        wire: &mut [u8],
         deadline: Option<Instant>,
-    ) -> Result<bool, HandshakeError> {
-        if let Err(error) = self.advance_input(fd, input, wire, &mut [], deadline).await {
-            let alert = self.tls.borrow_mut().take_alert();
-            let _ = send(fd, &alert, deadline).await;
-            return Err(error.into());
+    ) -> Result<(), TlsError> {
+        loop {
+            check_deadline(deadline)?;
+            if let Err(error) = self
+                .advance_input(fd, input, Delivery::BufferOnly, deadline)
+                .await
+            {
+                let alert = self.tls.borrow_mut().take_alert();
+                let _ = send(fd, &alert, deadline).await;
+                return Err(error);
+            }
+            if !self.tls.borrow().connection.common().is_handshaking() {
+                return Ok(());
+            }
+            if input.eof {
+                return Err(TlsError::Closed);
+            }
+            input.refill(self, fd, deadline).await?;
         }
-        if !self.tls.borrow().connection.common().is_handshaking() {
-            Ok(true)
-        } else if input.eof {
-            Err(Errno::PROTO.into())
-        } else {
-            Ok(false)
-        }
-    }
-
-    pub(crate) async fn read_buffered(
-        &self,
-        fd: &TcpStream,
-        input: &mut Input,
-        wire: &mut [u8],
-        dst: &mut [u8],
-        deadline: Option<Instant>,
-    ) -> Result<Option<usize>, Errno> {
-        if !input.remainder.is_empty() {
-            return Ok(Some(input.drain(dst)));
-        }
-        if input.eof {
-            return Ok(Some(0));
-        }
-        if input.available.is_empty() {
-            return Ok(None);
-        }
-        Ok(self.advance_input(fd, input, wire, dst, deadline).await?)
     }
 }
 
 impl Input {
-    pub(super) fn receive_tail<'a>(&mut self, wire: &'a mut [u8]) -> Result<&'a mut [u8], Errno> {
-        if self.available.start != 0 {
-            wire.copy_within(self.available.clone(), 0);
-            self.available = 0..self.available.len();
+    pub(super) fn new() -> Self {
+        Self {
+            wire: vec![0; WIRE_CAPACITY].into_boxed_slice(),
+            available: 0..0,
+            remainder: Vec::new(),
+            offset: 0,
+            eof: false,
         }
-        let tail = &mut wire[self.available.end..];
-        if tail.is_empty() {
-            return Err(Errno::PROTO);
-        }
-        Ok(tail)
     }
 
-    pub(super) fn received(&mut self, n: usize) {
-        self.available.end += n;
+    pub(super) async fn read(
+        &mut self,
+        session: &Session,
+        dst: &mut [u8],
+        deadline: Option<Instant>,
+    ) -> Result<usize, TlsError> {
+        let fd = session.socket()?;
+        check_deadline(deadline)?;
+        if !self.remainder.is_empty() {
+            return Ok(self.drain(dst));
+        }
+        if self.eof {
+            return Ok(0);
+        }
+        loop {
+            if !self.available.is_empty()
+                && let Some(n) = session
+                    .advance_input(&fd, self, Delivery::Deliver(dst), deadline)
+                    .await
+                    .inspect_err(|_| session.disconnect())?
+            {
+                return Ok(n);
+            }
+            self.refill(session, &fd, deadline).await?;
+            check_deadline(deadline)?;
+        }
+    }
+
+    async fn refill(
+        &mut self,
+        session: &Session,
+        fd: &TcpStream,
+        deadline: Option<Instant>,
+    ) -> Result<(), TlsError> {
+        let mut guard = AbortOnDrop(Some(session));
+        if self.available.start != 0 {
+            self.wire.copy_within(self.available.clone(), 0);
+            self.available = 0..self.available.len();
+        }
+        let tail = &mut self.wire[self.available.end..];
+        if tail.is_empty() {
+            return Err(TlsError::InputFull);
+        }
+        match operations::read_with_deadline(fd, tail, deadline).await {
+            Ok(0) => return Err(TlsError::Truncated),
+            Ok(n) => self.available.end += n,
+            // Only a completed idle read can report a retryable interruption.
+            Err(error @ (Errno::TIME | Errno::TIMEDOUT | Errno::CANCELED)) => {
+                guard.0 = None;
+                return Err(error.into());
+            }
+            Err(error) => return Err(error.into()),
+        }
+        guard.0 = None;
+        Ok(())
     }
 
     fn drain(&mut self, dst: &mut [u8]) -> usize {

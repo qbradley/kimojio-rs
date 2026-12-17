@@ -216,6 +216,46 @@ async fn a_partial_session_ticket_does_not_block_writes() {
 }
 
 #[kimojio::test]
+async fn accepted_early_data_returns_a_typed_handshake_error() {
+    use std::io::{Read, Write};
+
+    let (mut client, mut server) = configs(&version::TLS13);
+    Arc::get_mut(&mut client).unwrap().enable_early_data = true;
+    Arc::get_mut(&mut server).unwrap().max_early_data_size = 1024;
+    let (first, a) = UnixStream::pair().unwrap();
+    let (mut resumed, b) = UnixStream::pair().unwrap();
+    let peer = std::thread::spawn(move || {
+        let timeout = Some(Duration::from_secs(5));
+        for sock in [&first, &resumed] {
+            sock.set_read_timeout(timeout).unwrap();
+            sock.set_write_timeout(timeout).unwrap();
+        }
+        let connect = || {
+            rustls::ClientConnection::new(client.clone(), "localhost".try_into().unwrap()).unwrap()
+        };
+        // The application byte follows the session tickets on the wire.
+        let mut first = rustls::StreamOwned::new(connect(), first);
+        first.read_exact(&mut [0]).unwrap();
+        assert!(first.conn.tls13_tickets_received() > 0);
+
+        let mut conn = connect();
+        conn.early_data().unwrap().write_all(b"early").unwrap();
+        while conn.wants_write() {
+            conn.write_tls(&mut resumed).unwrap();
+        }
+        resumed // Keep the socket open while the server processes the early data.
+    });
+
+    let mut first = TlsStream::server(a.into(), server.clone(), deadline())
+        .await
+        .unwrap();
+    first.write(b"!", deadline()).await.unwrap();
+    let result = TlsStream::server(b.into(), server, deadline()).await;
+    peer.join().unwrap();
+    assert!(matches!(result, Err(HandshakeError::EarlyDataUnsupported)));
+}
+
+#[kimojio::test]
 async fn server_handshake_waits_for_its_final_flight_to_drain() {
     use std::io::{ErrorKind, Read, Write};
 
@@ -342,7 +382,26 @@ async fn truncation_is_not_clean_eof() {
     let (a, b) = UnixStream::pair().unwrap();
     let (mut client, server) = pair(a.into(), b.into(), &version::TLS12).await;
     drop(server);
-    assert!(client.try_read(&mut [0], deadline()).await.is_err());
+    assert_eq!(
+        client.try_read(&mut [0], deadline()).await,
+        Err(Errno::CONNRESET)
+    );
+    assert_eq!(client.write(b"next", deadline()).await, Err(Errno::PIPE));
+}
+
+#[kimojio::test]
+async fn handshake_distinguishes_truncation_from_a_local_deadline() {
+    let (_, server) = configs(&version::TLS13);
+    let (a, b) = UnixStream::pair().unwrap();
+    let expired = Some(kimojio::clock_now());
+    assert!(matches!(
+        TlsStream::server(a.into(), server.clone(), expired).await,
+        Err(HandshakeError::Timeout)
+    ));
+    assert!(matches!(
+        TlsStream::server(b.into(), server, deadline()).await,
+        Err(HandshakeError::Truncated)
+    ));
 }
 
 #[kimojio::test]

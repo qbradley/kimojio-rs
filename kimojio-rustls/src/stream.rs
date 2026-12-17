@@ -2,7 +2,10 @@
 // Licensed under the MIT License.
 
 mod driver;
+mod error;
 use driver::{Connection, Input, Outbound, Session};
+use error::TlsError;
+pub use error::TlsError as HandshakeError;
 use kimojio::{AsyncStreamRead, AsyncStreamWrite, Errno, OwnedFd, SplittableStream, operations};
 use rustls::client::UnbufferedClientConnection;
 use rustls::server::UnbufferedServerConnection;
@@ -15,37 +18,6 @@ use std::time::Instant;
 
 const BATCH: usize = 64 * 1024;
 const WIRE_CAPACITY: usize = BATCH + 1024;
-
-/// The handshake failed before the stream could carry application data.
-#[derive(Debug)]
-pub enum HandshakeError {
-    Transport(Errno),
-    Tls(rustls::Error),
-}
-
-impl std::fmt::Display for HandshakeError {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        match self {
-            Self::Transport(e) => e.fmt(f),
-            Self::Tls(e) => e.fmt(f),
-        }
-    }
-}
-
-impl std::error::Error for HandshakeError {
-    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
-        match self {
-            Self::Transport(e) => Some(e),
-            Self::Tls(e) => Some(e),
-        }
-    }
-}
-
-impl From<Errno> for HandshakeError {
-    fn from(e: Errno) -> Self {
-        Self::Transport(e)
-    }
-}
 
 /// A handshaken TLS socket local to one Kimojio executor. Splitting permits one
 /// concurrent reader and writer without serializing their socket operations.
@@ -62,7 +34,6 @@ pub struct TlsStream {
 /// returns a timeout can be retried.
 pub struct TlsReadHalf {
     shared: Rc<Session>,
-    wire: Box<[u8]>,
     input: Input,
 }
 
@@ -85,9 +56,9 @@ impl Drop for AbortOnDrop<'_> {
     }
 }
 
-fn check_deadline(deadline: Option<Instant>) -> Result<(), Errno> {
+fn check_deadline(deadline: Option<Instant>) -> Result<(), TlsError> {
     if deadline.is_some_and(|end| end <= kimojio::clock_now()) {
-        Err(Errno::TIMEDOUT)
+        Err(TlsError::Timeout)
     } else {
         Ok(())
     }
@@ -102,7 +73,7 @@ impl TlsStream {
         deadline: Option<Instant>,
     ) -> Result<Self, HandshakeError> {
         check_deadline(deadline)?;
-        let client = UnbufferedClientConnection::new(config, name).map_err(HandshakeError::Tls)?;
+        let client = UnbufferedClientConnection::new(config, name)?;
         Self::handshake(fd, Connection::Client(client), deadline).await
     }
 
@@ -115,7 +86,7 @@ impl TlsStream {
         deadline: Option<Instant>,
     ) -> Result<Self, HandshakeError> {
         check_deadline(deadline)?;
-        let server = UnbufferedServerConnection::new(config).map_err(HandshakeError::Tls)?;
+        let server = UnbufferedServerConnection::new(config)?;
         Self::handshake(fd, Connection::Server(server), deadline).await
     }
 
@@ -126,45 +97,21 @@ impl TlsStream {
     ) -> Result<Self, HandshakeError> {
         let fd = Rc::new(TcpStream::from(fd));
         let shared = Rc::new(Session::new(connection, Rc::clone(&fd)));
-        let mut stream = Self {
+        let mut input = Input::new();
+        shared.handshake(&fd, &mut input, deadline).await?;
+        Ok(Self {
             rx: TlsReadHalf {
                 shared: Rc::clone(&shared),
-                wire: vec![0; WIRE_CAPACITY].into_boxed_slice(),
-                input: Input::default(),
+                input,
             },
             tx: TlsWriteHalf {
-                shared: Rc::clone(&shared),
+                shared,
                 // Room for record headers and authentication tags in a batch.
                 wire: vec![0; WIRE_CAPACITY],
                 gathered: Vec::new(),
                 shutdown: false,
             },
-        };
-        loop {
-            check_deadline(deadline)?;
-            if shared
-                .handshake_complete(&fd, &mut stream.rx.input, &mut stream.rx.wire, deadline)
-                .await?
-            {
-                return Ok(stream);
-            }
-            stream.rx.receive(&fd, deadline).await?;
-        }
-    }
-}
-
-impl TlsReadHalf {
-    async fn receive(&mut self, fd: &TcpStream, deadline: Option<Instant>) -> Result<(), Errno> {
-        let tail = self.input.receive_tail(&mut self.wire)?;
-        let mut guard = AbortOnDrop(Some(&self.shared));
-        let result = operations::read_with_deadline(fd, tail, deadline).await;
-        guard.0 = None;
-        let n = result?;
-        if n == 0 {
-            return Err(Errno::CONNRESET);
-        }
-        self.input.received(n);
-        Ok(())
+        })
     }
 }
 
@@ -177,26 +124,10 @@ impl AsyncStreamRead for TlsReadHalf {
         if buffer.is_empty() {
             return Ok(0);
         }
-        let fd = self.shared.socket()?;
-        check_deadline(deadline)?;
-        loop {
-            let result = match self
-                .shared
-                .read_buffered(&fd, &mut self.input, &mut self.wire, buffer, deadline)
-                .await
-            {
-                Ok(Some(n)) => return Ok(n),
-                Ok(None) => self.receive(&fd, deadline).await,
-                Err(error) => Err(error),
-            };
-            if let Err(errno) = result {
-                if !matches!(errno, Errno::TIME | Errno::TIMEDOUT | Errno::CANCELED) {
-                    self.shared.disconnect();
-                }
-                return Err(errno);
-            }
-            check_deadline(deadline)?;
-        }
+        self.input
+            .read(&self.shared, buffer, deadline)
+            .await
+            .map_err(Into::into)
     }
 
     async fn read(
@@ -215,11 +146,15 @@ impl AsyncStreamRead for TlsReadHalf {
     }
 }
 
-async fn send(fd: &TcpStream, mut pending: &[u8], deadline: Option<Instant>) -> Result<(), Errno> {
+async fn send(
+    fd: &TcpStream,
+    mut pending: &[u8],
+    deadline: Option<Instant>,
+) -> Result<(), TlsError> {
     while !pending.is_empty() {
         let sent = operations::write_with_deadline(fd, pending, deadline).await?;
         if sent == 0 {
-            return Err(Errno::PIPE);
+            return Err(TlsError::WriteZero);
         }
         pending = &pending[sent..];
     }

@@ -29,11 +29,14 @@ The adapter accepts caller-provided configs, so the caller controls trust
 roots, certificates, ALPN, and protocol versions.
 
 `TlsStream::client` and `TlsStream::server` take a connected socket and
-finish the handshake before returning. `HandshakeError` distinguishes a
-transport failure from a rustls error. Call `split()` to run the two halves
-independently. Use the default server setting `max_early_data_size = 0`.
-The stream does not deliver 0-RTT data. If rustls accepts early data, the
-handshake fails instead of silently discarding the bytes.
+finish the handshake before returning. `HandshakeError::Transport` retains
+the socket error and `HandshakeError::Tls` retains the rustls error. Match
+other variants with a fallback. The enum is non-exhaustive.
+
+Leave `max_early_data_size` at zero on the server. If rustls accepts 0-RTT
+data, the handshake fails with `HandshakeError::EarlyDataUnsupported`
+instead of silently discarding the bytes. After the handshake, `split()`
+lets each half run independently. Kimojio's stream traits report `Errno`.
 
 ## Buffer ownership
 
@@ -59,8 +62,10 @@ then acknowledges them to rustls before the next batch. Ordinary reads
 do not wait for writes. Rustls queues a requested key update for the next
 write. A fatal read error closes the connection without waiting to send an alert.
 
-An idle read can resume after its deadline expires. Dropping a pending
-socket operation closes both halves because its byte count is unknown.
+An idle read can resume after its deadline expires. A timeout while sending
+control records closes both halves, even if a read triggered the send.
+Dropping a pending socket operation closes both halves because its byte
+count is unknown.
 A failed write also closes the connection once rustls has accepted data.
 Do not assume a failed write delivered no bytes.
 
