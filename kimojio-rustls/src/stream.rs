@@ -25,7 +25,7 @@ const INITIAL_OUTPUT_CAPACITY: usize = BATCH + 1024;
 /// Dropping an in-flight socket I/O future closes the connection: its completion
 /// may already have consumed bytes. A failed write likewise cannot be replayed.
 /// Any failed exact `read` closes both halves. Use `try_read` to track partial
-/// progress and resume after an idle timeout.
+/// progress. Retry `try_read` after `TIMEDOUT`, not after `PIPE`.
 pub struct TlsStream {
     rx: TlsReadHalf,
     tx: TlsWriteHalf,

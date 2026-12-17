@@ -56,8 +56,19 @@ impl Output {
         deadline: Option<Instant>,
     ) -> Result<(), TlsError> {
         self.flight_sent.reset();
-        let _active = self.active.lock_with_deadline(deadline).await?;
-        send(fd, flight, deadline).await?;
+        let _active = self
+            .active
+            .lock_with_deadline(deadline)
+            .await
+            .map_err(TlsError::FlightInterrupted)?;
+        send(fd, flight, deadline)
+            .await
+            .map_err(|error| match error {
+                TlsError::Transport(e) => {
+                    interruption(e).map_or(error, TlsError::FlightInterrupted)
+                }
+                other => other,
+            })?;
         tls.borrow_mut().transmitted()?;
         self.flight_sent.set();
         Ok(())
@@ -518,8 +529,9 @@ impl Input {
             Ok(n) => self.available.end += n,
             // Only a completed idle read can report a retryable interruption.
             Err(error) => {
-                if interruption(error).is_some() {
+                if let Some(reason) = interruption(error) {
                     guard.complete();
+                    return Err(reason.into());
                 }
                 return Err(error.into());
             }
@@ -537,5 +549,59 @@ impl Input {
             self.offset = 0;
         }
         n
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{HandshakeError, provider};
+    use kimojio::{Errno, OwnedFd};
+    use rustls::{ClientConfig, RootCertStore};
+    use std::io::{ErrorKind, Write};
+    use std::os::unix::net::UnixStream;
+    use std::time::Duration;
+
+    async fn blocked_flight() -> TlsError {
+        // Use ClientHello to force a control flight without relying on a
+        // particular peer message triggering a post-handshake transmission.
+        let config = ClientConfig::builder_with_provider(provider())
+            .with_safe_default_protocol_versions()
+            .unwrap()
+            .with_root_certificates(RootCertStore::empty())
+            .with_no_client_auth();
+        let client =
+            UnbufferedClientConnection::new(config.into(), "localhost".try_into().unwrap())
+                .unwrap();
+        let (mut socket, _peer) = UnixStream::pair().unwrap();
+        socket.set_nonblocking(true).unwrap();
+        loop {
+            match socket.write(&[0; 8192]) {
+                Ok(n) if n > 0 => continue,
+                Err(e) if e.kind() == ErrorKind::WouldBlock => break,
+                result => panic!("filling socket: {result:?}"),
+            }
+        }
+        socket.set_nonblocking(false).unwrap();
+        let session = Session::new(
+            Connection::Client(client),
+            TcpStream::from(OwnedFd::from(socket)),
+        );
+        let deadline = Some(kimojio::clock_now() + Duration::from_millis(20));
+        let error = session
+            .handshake(&mut Input::new(), deadline)
+            .await
+            .unwrap_err();
+        assert!(matches!(session.begin_write(None), Err(TlsError::Closed)));
+        error
+    }
+
+    #[kimojio::test]
+    async fn blocked_flight_closes_stream_but_preserves_handshake_deadline() {
+        assert_eq!(Errno::from(blocked_flight().await), Errno::PIPE);
+        assert!(matches!(
+            HandshakeError::from(blocked_flight().await),
+            HandshakeError::Timeout
+        ));
     }
 }

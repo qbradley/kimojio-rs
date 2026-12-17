@@ -47,8 +47,10 @@ impl From<TlsError> for HandshakeError {
     fn from(error: TlsError) -> Self {
         match error {
             TlsError::Transport(e) => e.into(),
-            TlsError::Timeout => Self::Timeout,
-            TlsError::Canceled => Self::Canceled,
+            TlsError::Timeout | TlsError::FlightInterrupted(TimeoutError::Timeout) => Self::Timeout,
+            TlsError::Canceled | TlsError::FlightInterrupted(TimeoutError::Canceled) => {
+                Self::Canceled
+            }
             TlsError::Tls(e) => Self::Tls(e),
             TlsError::EarlyDataUnsupported => Self::EarlyDataUnsupported,
             TlsError::Truncated => Self::Truncated,
@@ -69,6 +71,8 @@ pub(super) enum TlsError {
     Timeout,
     #[error("the TLS operation was canceled")]
     Canceled,
+    #[error("TLS control transmission was interrupted: {0:?}")]
+    FlightInterrupted(TimeoutError),
     #[error("the peer closed the transport without close_notify")]
     Truncated,
     #[error("the TLS stream is closed")]
@@ -102,7 +106,8 @@ impl From<TlsError> for Errno {
             TlsError::Canceled => Self::CANCELED,
             TlsError::EarlyDataUnsupported => Self::NOTSUP,
             TlsError::Truncated => Self::CONNRESET,
-            TlsError::Closed
+            TlsError::FlightInterrupted(_)
+            | TlsError::Closed
             | TlsError::WriteZero
             | TlsError::Encrypt(EncryptError::EncryptExhausted) => Self::PIPE,
             TlsError::Tls(_)

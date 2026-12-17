@@ -42,7 +42,8 @@ lets each half run independently. Kimojio's stream traits report `Errno`.
 
 ## Buffer ownership
 
-Each half starts with a 65 KiB wire buffer. The unbuffered rustls API
+Each half starts with a 65 KiB wire buffer. The receive limit is fixed
+independently of the write batch size. The unbuffered rustls API
 processes incoming records in the buffer that io_uring filled. This skips
 the copy into rustls's buffered input queue. A short application read
 keeps the remaining plaintext for the next read.
@@ -69,10 +70,11 @@ including a timeout before the first byte or EOF before the buffer is full.
 The buffer may contain a partial message. Do not retry the exact read.
 
 For resumable reads, use `try_read` and track the number of bytes returned.
-After an idle timeout, pass the unfilled suffix with a new deadline.
+An idle timeout returns `Errno::TIMEDOUT`. Pass the unfilled suffix with
+a new deadline to resume.
 `Ok(0)` on a nonempty buffer means authenticated EOF and leaves output usable.
-A timeout while sending control records closes both halves, even if a
-`try_read` triggered the send.
+If a timeout or cancellation interrupts a control transmission, both
+halves close and `try_read` returns `Errno::PIPE`. Do not retry.
 Dropping a pending socket operation closes both halves because its byte
 count is unknown.
 A failed write also closes the connection once rustls has accepted data.

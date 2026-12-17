@@ -205,7 +205,10 @@ async fn a_partial_session_ticket_does_not_block_writes() {
     let (mut reader, mut writer) = client.split().await.unwrap();
     let mut buf = [0; 4];
     let end = Instant::now() + Duration::from_millis(20);
-    assert_eq!(reader.try_read(&mut buf, Some(end)).await, Err(Errno::TIME));
+    assert_eq!(
+        reader.try_read(&mut buf, Some(end)).await,
+        Err(Errno::TIMEDOUT)
+    );
     try_join!(
         reader.read(&mut buf, deadline()),
         writer.write(b"ping", deadline())
@@ -498,10 +501,10 @@ async fn idle_try_read_can_resume_after_timeout() {
     let filled = client.try_read(&mut reply, deadline()).await.unwrap();
     assert_eq!(filled, 1);
     let end = Instant::now() + Duration::from_millis(20);
-    assert!(matches!(
+    assert_eq!(
         client.try_read(&mut reply[filled..], Some(end)).await,
-        Err(Errno::TIME | Errno::TIMEDOUT)
-    ));
+        Err(Errno::TIMEDOUT)
+    );
     server.write(b"k", deadline()).await.unwrap();
     assert_eq!(
         client
