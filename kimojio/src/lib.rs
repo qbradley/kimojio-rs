@@ -25,6 +25,7 @@ mod async_stream;
 mod buffer_pipe;
 mod cancellation_token;
 pub mod configuration;
+mod cpu;
 mod errors;
 mod handle_table;
 pub mod io_type;
@@ -69,6 +70,7 @@ pub use async_stream::{
 pub use buffer_pipe::{BufferPipe, BufferReadStream, BufferStream, BufferWriteStream};
 pub use cancellation_token::CancellationToken;
 use configuration::Configuration;
+pub use cpu::current_cpu_id;
 pub use errors::{
     CanceledError, ChannelError, TaskHandleError, TimeoutError, errno_from_task_handle_result,
 };

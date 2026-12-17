@@ -3,7 +3,6 @@
 use std::rc::Rc;
 
 use futures::Future;
-use rustix::thread::sched_getcpu;
 use rustix_uring::Errno;
 
 use crate::{
@@ -68,7 +67,7 @@ fn poll_task(task: Rc<Task>, mut task_state: TaskStateCellRef<'_>) -> TaskStateC
             tag,
             start_time,
             activity_id,
-            cpu: sched_getcpu() as u16,
+            cpu: crate::current_cpu_id() as u16,
         },
     );
 
