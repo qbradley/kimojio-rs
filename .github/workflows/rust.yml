@@ -53,6 +53,23 @@ jobs:
 
     - name: Check features
       run: cargo +${{ matrix.rust }} clippy --locked --all-targets --all-features -- -D warnings
+
+    - name: Check rustls adapter
+      working-directory: kimojio-rustls
+      run: |
+        cargo +${{ matrix.rust }} fmt -- --check
+        cargo +${{ matrix.rust }} clippy --locked --all-targets --all-features -- -D warnings
+        cargo +${{ matrix.rust }} tree --locked --target all --all-features --prefix none > "$RUNNER_TEMP/rustls-tree"
+        if grep '^ring ' "$RUNNER_TEMP/rustls-tree"; then
+          echo "The rustls adapter must not enable ring."
+          exit 1
+        fi
+        mkdir -p "$RUNNER_TEMP/symcrypt"
+        curl -fsSL https://github.com/microsoft/SymCrypt/releases/download/v103.13.0/symcrypt-linux-generic-amd64-release-103.13.0-286762b.tar.gz -o "$RUNNER_TEMP/symcrypt.tar.gz"
+        echo "c3aa92e01a3c15e33b54ca3d5e49b62076a72d4e84b3b80e2f8f4d6877427269  $RUNNER_TEMP/symcrypt.tar.gz" | sha256sum -c -
+        tar -xzf "$RUNNER_TEMP/symcrypt.tar.gz" -C "$RUNNER_TEMP/symcrypt" ./lib
+        export SYMCRYPT_LIB_PATH="$RUNNER_TEMP/symcrypt/lib"
+        LD_LIBRARY_PATH="$SYMCRYPT_LIB_PATH" cargo +${{ matrix.rust }} test --locked
     
   coverage:
     if: github.repository == 'Azure/kimojio-rs'

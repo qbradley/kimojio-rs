@@ -1,0 +1,17 @@
+[package]
+name = "kimojio-rustls"
+version = "0.19.1"
+edition = "2024"
+rust-version = "1.93"
+license = "MIT"
+description = "Full-duplex rustls streams for Kimojio with Microsoft SymCrypt"
+
+[dependencies]
+kimojio = { path = "../kimojio", version = "0.19.1", default-features = false }
+libc = "0.2"
+rustls = { version = "0.23.48", default-features = false, features = ["std", "custom-provider"] }
+rustls-symcrypt = "0.3"
+
+[dev-dependencies]
+futures = "0.3"
+openssl = "0.10"

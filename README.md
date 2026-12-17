@@ -24,6 +24,9 @@ Key characteristics:
 
 Kimojio requires Linux Kernel of at least version 5.15 for sufficient I/O uring support.
 
+For TLS with Microsoft SymCrypt instead of OpenSSL, see the optional
+[kimojio-rustls adapter](kimojio-rustls/README.md).
+
 ### Installing
 
 1. Add kimojio to your project:
