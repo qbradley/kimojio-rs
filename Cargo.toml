@@ -10,6 +10,7 @@ members = [
 ]
 
 resolver = "3"
+exclude = ["kimojio-rustls"]
 
 [workspace.package]
 version = "0.19.1"
