@@ -4,8 +4,8 @@
 //! The driver owns the rustls cursor and every encoded flight. Socket waits
 //! never borrow rustls. Only the holder of the output lock can finish a flight.
 
-use super::{TlsError, WIRE_CAPACITY, check_deadline, send};
-use kimojio::{AsyncEvent, AsyncLock, Errno, operations};
+use super::{TlsError, WIRE_CAPACITY, check_deadline, error::interruption, send};
+use kimojio::{AsyncEvent, AsyncLock, operations};
 use rustls::CommonState;
 use rustls::client::UnbufferedClientConnection;
 use rustls::server::UnbufferedServerConnection;
@@ -116,9 +116,12 @@ impl Driver {
                 &mut self.flight,
             ),
         }?;
-        if matches!(progress, Inbound::NeedInput | Inbound::Flush(_)) {
-            self.prefix
-                .extend_from_slice(&input.wire[input.available.clone()]);
+        match &progress {
+            Inbound::NeedInput | Inbound::Flush(_) => {
+                self.prefix
+                    .extend_from_slice(&input.wire[input.available.clone()]);
+            }
+            Inbound::Continue | Inbound::Plaintext(_) | Inbound::Eof => {}
         }
         Ok(progress)
     }
@@ -326,6 +329,9 @@ impl Session {
         send(fd, &wire[..n], deadline).await
     }
 
+    /// `None` requests a socket refill. `Some(n)` reports plaintext delivered
+    /// by this call. `Some(0)` marks authenticated EOF, which `input.eof`
+    /// remembers for subsequent reads, including after the handshake.
     async fn advance_input(
         &self,
         fd: &TcpStream,
@@ -440,11 +446,12 @@ impl Input {
             Ok(0) => return Err(TlsError::Truncated),
             Ok(n) => self.available.end += n,
             // Only a completed idle read can report a retryable interruption.
-            Err(error @ (Errno::TIME | Errno::TIMEDOUT | Errno::CANCELED)) => {
-                guard.complete();
+            Err(error) => {
+                if interruption(error).is_some() {
+                    guard.complete();
+                }
                 return Err(error.into());
             }
-            Err(error) => return Err(error.into()),
         }
         guard.complete();
         Ok(())

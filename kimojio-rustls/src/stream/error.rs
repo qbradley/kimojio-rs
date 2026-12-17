@@ -25,12 +25,20 @@ pub enum HandshakeError {
     Adapter(#[source] Box<dyn std::error::Error + Send + Sync>),
 }
 
+pub(super) fn interruption(error: Errno) -> Option<TimeoutError> {
+    match error {
+        Errno::TIME | Errno::TIMEDOUT => Some(TimeoutError::Timeout),
+        Errno::CANCELED => Some(TimeoutError::Canceled),
+        _ => None,
+    }
+}
+
 impl From<Errno> for HandshakeError {
     fn from(error: Errno) -> Self {
-        match error {
-            Errno::TIME | Errno::TIMEDOUT => Self::Timeout,
-            Errno::CANCELED => Self::Canceled,
-            other => Self::Transport(other),
+        match interruption(error) {
+            Some(TimeoutError::Timeout) => Self::Timeout,
+            Some(TimeoutError::Canceled) => Self::Canceled,
+            None => Self::Transport(error),
         }
     }
 }
