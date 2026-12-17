@@ -34,6 +34,8 @@ zerocopy.workspace = true
 
 [features]
 default = ["tls"]
+# Pin each runtime thread and index its task state by Linux CPU ID.
+per-cpu = []
 # Enable TLS/OpenSSL support
 tls = ["dep:openssl", "dep:kimojio-tls"]
 # Enable IoUring feature which optimizes the uring hot path at the tradeoff of
@@ -59,6 +61,10 @@ rustdoc-args = ["--cfg", "docsrs"]
 [dev-dependencies]
 criterion.workspace = true
 tempfile.workspace = true
+
+[[bench]]
+name = "task_state"
+harness = false
 
 [[bench]]
 name = "iouring"

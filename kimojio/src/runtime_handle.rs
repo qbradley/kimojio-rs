@@ -299,10 +299,18 @@ mod test {
             static VALUE: Cell<i32> = const { Cell::new(0) };
         }
 
+        #[cfg(feature = "per-cpu")]
+        let allowed = rustix::thread::sched_getaffinity(None).unwrap();
+        #[cfg(feature = "per-cpu")]
+        if allowed.count() < 2 {
+            return;
+        }
         let mut runtime1 = Runtime::new(0, Configuration::new());
         let thread = {
             let handle = runtime1.get_handle();
             std::thread::spawn(move || {
+                #[cfg(feature = "per-cpu")]
+                rustix::thread::sched_setaffinity(None, &allowed).unwrap();
                 let mut runtime2 = Runtime::new(0, Configuration::new());
                 let result = runtime2.block_on(async move {
                     let mut client = handle
