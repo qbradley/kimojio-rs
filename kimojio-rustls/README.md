@@ -29,9 +29,11 @@ The adapter accepts caller-provided configs, so the caller controls trust
 roots, certificates, ALPN, and protocol versions.
 
 `TlsStream::client` and `TlsStream::server` take a connected socket and
-finish the handshake before returning. `HandshakeError::Transport` retains
-the socket error and `HandshakeError::Tls` retains the rustls error. Match
-other variants with a fallback. The enum is non-exhaustive.
+finish the handshake before returning. Deadline expiry always returns
+`HandshakeError::Timeout`, including during socket I/O. Cancellation returns
+`HandshakeError::Canceled`. `HandshakeError::Transport` retains other socket
+errors and `HandshakeError::Tls` retains the rustls error. Match other
+variants with a fallback. The enum is non-exhaustive.
 
 Leave `max_early_data_size` at zero on the server. If rustls accepts 0-RTT
 data, the handshake fails with `HandshakeError::EarlyDataUnsupported`
@@ -62,8 +64,15 @@ then acknowledges them to rustls before the next batch. Ordinary reads
 do not wait for writes. Rustls queues a requested key update for the next
 write. A fatal read error closes the connection without waiting to send an alert.
 
-An idle read can resume after its deadline expires. A timeout while sending
-control records closes both halves, even if a read triggered the send.
+`read` fills the entire buffer or closes both halves. Any error is terminal,
+including a timeout before the first byte or EOF before the buffer is full.
+The buffer may contain a partial message. Do not retry the exact read.
+
+For resumable reads, use `try_read` and track the number of bytes returned.
+After an idle timeout, pass the unfilled suffix with a new deadline.
+`Ok(0)` on a nonempty buffer means authenticated EOF and leaves output usable.
+A timeout while sending control records closes both halves, even if a
+`try_read` triggered the send.
 Dropping a pending socket operation closes both halves because its byte
 count is unknown.
 A failed write also closes the connection once rustls has accepted data.

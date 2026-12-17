@@ -4,8 +4,8 @@
 mod driver;
 mod error;
 use driver::{Connection, Input, Outbound, Session};
+pub use error::HandshakeError;
 use error::TlsError;
-pub use error::TlsError as HandshakeError;
 use kimojio::{AsyncStreamRead, AsyncStreamWrite, Errno, OwnedFd, SplittableStream, operations};
 use rustls::client::UnbufferedClientConnection;
 use rustls::server::UnbufferedServerConnection;
@@ -24,14 +24,17 @@ const WIRE_CAPACITY: usize = BATCH + 1024;
 ///
 /// Dropping an in-flight socket I/O future closes the connection: its completion
 /// may already have consumed bytes. A failed write likewise cannot be replayed.
+/// Any failed exact `read` closes both halves. Use `try_read` to track partial
+/// progress and resume after an idle timeout.
 pub struct TlsStream {
     rx: TlsReadHalf,
     tx: TlsWriteHalf,
 }
 
 /// Independently scheduled TLS input. Only an authenticated close is EOF.
-/// Dropping a pending socket read closes both halves. An idle read that
-/// returns a timeout can be retried.
+/// A failed exact `read` closes both halves, even before the first byte.
+/// An idle `try_read` timeout is retryable. Dropping a pending socket read
+/// closes both halves.
 pub struct TlsReadHalf {
     shared: Rc<Session>,
     input: Input,
@@ -44,16 +47,6 @@ pub struct TlsWriteHalf {
     wire: Vec<u8>,
     gathered: Vec<u8>,
     shutdown: bool,
-}
-
-struct AbortOnDrop<'a>(Option<&'a Session>);
-
-impl Drop for AbortOnDrop<'_> {
-    fn drop(&mut self) {
-        if let Some(shared) = self.0 {
-            shared.disconnect();
-        }
-    }
 }
 
 fn check_deadline(deadline: Option<Instant>) -> Result<(), TlsError> {
@@ -135,13 +128,16 @@ impl AsyncStreamRead for TlsReadHalf {
         mut buffer: &mut [u8],
         deadline: Option<Instant>,
     ) -> Result<(), Errno> {
+        // An exact read cannot report how much plaintext it already consumed.
+        let guard = self.shared.abort_on_drop();
         while !buffer.is_empty() {
-            let n = self.try_read(buffer, deadline).await?;
+            let n = self.input.read(&self.shared, buffer, deadline).await?;
             if n == 0 {
                 return Err(Errno::PIPE);
             }
             buffer = &mut buffer[n..];
         }
+        guard.complete();
         Ok(())
     }
 }
@@ -179,7 +175,7 @@ impl AsyncStreamWrite for TlsWriteHalf {
         // Once any plaintext is accepted, a write-all error cannot describe
         // which prefix reached the peer. Never allow a retry on that session.
         let shared = &*self.shared;
-        let mut guard = AbortOnDrop(Some(shared));
+        let guard = shared.abort_on_drop();
         loop {
             IoSlice::advance_slices(&mut buffers, 0);
             if buffers.is_empty() {
@@ -212,7 +208,7 @@ impl AsyncStreamWrite for TlsWriteHalf {
                 .await?;
             IoSlice::advance_slices(&mut buffers, consumed);
         }
-        guard.0 = None;
+        guard.complete();
         Ok(())
     }
 
@@ -222,13 +218,13 @@ impl AsyncStreamWrite for TlsWriteHalf {
             return Ok(());
         }
         let shared = &*self.shared;
-        let mut guard = AbortOnDrop(Some(shared));
+        let guard = shared.abort_on_drop();
         shared
             .transmit(&fd, Outbound::CloseNotify, &mut self.wire, None)
             .await?;
         operations::shutdown(&*fd, libc::SHUT_WR).await?;
         self.shutdown = true;
-        guard.0 = None;
+        guard.complete();
         Ok(())
     }
 

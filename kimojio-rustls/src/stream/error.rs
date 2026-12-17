@@ -4,11 +4,53 @@
 use kimojio::{Errno, TimeoutError};
 use rustls::unbuffered::{EncodeError, EncryptError};
 
-/// TLS failures retain their cause during construction. Established streams
-/// report `Errno` as required by Kimojio's stream traits.
+/// Failure to establish a TLS stream. Deadlines have the same outcome
+/// whether they expire before submission or while waiting on the socket.
 #[derive(Debug, thiserror::Error)]
 #[non_exhaustive]
-pub enum TlsError {
+pub enum HandshakeError {
+    #[error("socket operation failed: {0}")]
+    Transport(#[source] Errno),
+    #[error("TLS handshake failed: {0}")]
+    Tls(#[from] rustls::Error),
+    #[error("the server accepted unsupported TLS early data")]
+    EarlyDataUnsupported,
+    #[error("the TLS handshake exceeded its deadline")]
+    Timeout,
+    #[error("the TLS handshake was canceled")]
+    Canceled,
+    #[error("the peer closed the transport before the handshake completed")]
+    Truncated,
+    #[error("the TLS adapter could not complete the handshake: {0}")]
+    Adapter(#[source] Box<dyn std::error::Error + Send + Sync>),
+}
+
+impl From<Errno> for HandshakeError {
+    fn from(error: Errno) -> Self {
+        match error {
+            Errno::TIME | Errno::TIMEDOUT => Self::Timeout,
+            Errno::CANCELED => Self::Canceled,
+            other => Self::Transport(other),
+        }
+    }
+}
+
+impl From<TlsError> for HandshakeError {
+    fn from(error: TlsError) -> Self {
+        match error {
+            TlsError::Transport(e) => e.into(),
+            TlsError::Timeout => Self::Timeout,
+            TlsError::Canceled => Self::Canceled,
+            TlsError::Tls(e) => Self::Tls(e),
+            TlsError::EarlyDataUnsupported => Self::EarlyDataUnsupported,
+            TlsError::Truncated => Self::Truncated,
+            other => Self::Adapter(Box::new(other)),
+        }
+    }
+}
+
+#[derive(Debug, thiserror::Error)]
+pub(super) enum TlsError {
     #[error("socket operation failed: {0}")]
     Transport(#[from] Errno),
     #[error("TLS protocol error: {0}")]

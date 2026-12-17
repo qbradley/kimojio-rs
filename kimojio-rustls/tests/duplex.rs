@@ -463,7 +463,10 @@ async fn partial_exact_read_timeout_closes_both_halves() {
     ));
     assert_eq!(buf[0], b'b');
     assert_eq!(writer.write(b"next", deadline()).await, Err(Errno::PIPE));
-    assert_eq!(reader.try_read(&mut buf, deadline()).await, Err(Errno::PIPE));
+    assert_eq!(
+        reader.try_read(&mut buf, deadline()).await,
+        Err(Errno::PIPE)
+    );
 }
 
 #[kimojio::test]
@@ -478,17 +481,35 @@ async fn exact_read_failure_before_progress_is_terminal() {
 }
 
 #[kimojio::test]
+async fn early_eof_during_exact_read_closes_output() {
+    let (a, b) = UnixStream::pair().unwrap();
+    let (mut client, mut server) = pair(a.into(), b.into(), &version::TLS13).await;
+    server.shutdown().await.unwrap();
+    assert_eq!(client.read(&mut [0], deadline()).await, Err(Errno::PIPE));
+    assert_eq!(client.write(b"next", deadline()).await, Err(Errno::PIPE));
+}
+
+#[kimojio::test]
 async fn idle_try_read_can_resume_after_timeout() {
     let (a, b) = UnixStream::pair().unwrap();
     let (mut client, mut server) = pair(a.into(), b.into(), &version::TLS13).await;
+    let mut reply = [0; 2];
+    server.write(b"o", deadline()).await.unwrap();
+    let filled = client.try_read(&mut reply, deadline()).await.unwrap();
+    assert_eq!(filled, 1);
     let end = Instant::now() + Duration::from_millis(20);
     assert!(matches!(
-        client.try_read(&mut [0], Some(end)).await,
+        client.try_read(&mut reply[filled..], Some(end)).await,
         Err(Errno::TIME | Errno::TIMEDOUT)
     ));
-    server.write(b"ok", deadline()).await.unwrap();
-    let mut reply = [0; 2];
-    client.read(&mut reply, deadline()).await.unwrap();
+    server.write(b"k", deadline()).await.unwrap();
+    assert_eq!(
+        client
+            .try_read(&mut reply[filled..], deadline())
+            .await
+            .unwrap(),
+        1
+    );
     assert_eq!(&reply, b"ok");
 }
 

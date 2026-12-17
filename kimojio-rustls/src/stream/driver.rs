@@ -4,7 +4,7 @@
 //! The driver owns the rustls cursor and every encoded flight. Socket waits
 //! never borrow rustls. Only the holder of the output lock can finish a flight.
 
-use super::{AbortOnDrop, TlsError, WIRE_CAPACITY, check_deadline, send};
+use super::{TlsError, WIRE_CAPACITY, check_deadline, send};
 use kimojio::{AsyncEvent, AsyncLock, Errno, operations};
 use rustls::CommonState;
 use rustls::client::UnbufferedClientConnection;
@@ -37,6 +37,23 @@ pub(super) struct Session {
     output: AsyncLock<()>,
     flight_sent: AsyncEvent,
     socket: RefCell<Option<Rc<TcpStream>>>,
+}
+
+#[must_use]
+pub(super) struct AbortOnDrop<'a>(Option<&'a Session>);
+
+impl AbortOnDrop<'_> {
+    pub(super) fn complete(mut self) {
+        self.0 = None;
+    }
+}
+
+impl Drop for AbortOnDrop<'_> {
+    fn drop(&mut self) {
+        if let Some(session) = self.0 {
+            session.disconnect();
+        }
+    }
 }
 
 struct Driver {
@@ -260,6 +277,10 @@ impl Session {
         self.socket.borrow().clone().ok_or(TlsError::Closed)
     }
 
+    pub(super) fn abort_on_drop(&self) -> AbortOnDrop<'_> {
+        AbortOnDrop(Some(self))
+    }
+
     pub(super) fn disconnect(&self) {
         if let Some(fd) = self.socket.take() {
             self.flight_sent.set();
@@ -276,13 +297,13 @@ impl Session {
         flight: &[u8],
         deadline: Option<Instant>,
     ) -> Result<(), TlsError> {
-        let mut guard = AbortOnDrop(Some(self));
+        let guard = self.abort_on_drop();
         self.flight_sent.reset();
         let _output = self.output.lock_with_deadline(deadline).await?;
         send(fd, flight, deadline).await?;
         self.tls.borrow_mut().transmitted()?;
         self.flight_sent.set();
-        guard.0 = None;
+        guard.complete();
         Ok(())
     }
 
@@ -322,12 +343,14 @@ impl Session {
                     return Ok(Some(0));
                 }
                 Inbound::NeedInput => return Ok(None),
-                Inbound::Flush(flight) => self.send_flight(fd, &flight, deadline).await?,
-            }
-            if let Delivery::Deliver(dst) = &mut delivery
-                && !input.remainder.is_empty()
-            {
-                return Ok(Some(input.drain(dst)));
+                Inbound::Flush(flight) => {
+                    self.send_flight(fd, &flight, deadline).await?;
+                    if let Delivery::Deliver(dst) = &mut delivery
+                        && !input.remainder.is_empty()
+                    {
+                        return Ok(Some(input.drain(dst)));
+                    }
+                }
             }
         }
     }
@@ -404,7 +427,7 @@ impl Input {
         fd: &TcpStream,
         deadline: Option<Instant>,
     ) -> Result<(), TlsError> {
-        let mut guard = AbortOnDrop(Some(session));
+        let guard = session.abort_on_drop();
         if self.available.start != 0 {
             self.wire.copy_within(self.available.clone(), 0);
             self.available = 0..self.available.len();
@@ -418,12 +441,12 @@ impl Input {
             Ok(n) => self.available.end += n,
             // Only a completed idle read can report a retryable interruption.
             Err(error @ (Errno::TIME | Errno::TIMEDOUT | Errno::CANCELED)) => {
-                guard.0 = None;
+                guard.complete();
                 return Err(error.into());
             }
             Err(error) => return Err(error.into()),
         }
-        guard.0 = None;
+        guard.complete();
         Ok(())
     }
 
