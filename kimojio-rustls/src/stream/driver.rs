@@ -53,6 +53,7 @@ impl Output {
         fd: &TcpStream,
         flight: &[u8],
         tls: &RefCell<Driver>,
+        guard: AbortOnDrop<'_>,
         deadline: Option<Instant>,
     ) -> Result<(), TlsError> {
         self.flight_sent.reset();
@@ -71,6 +72,7 @@ impl Output {
             })?;
         tls.borrow_mut().transmitted()?;
         self.flight_sent.set();
+        guard.complete();
         Ok(())
     }
 
@@ -151,20 +153,14 @@ enum Delivery<'a> {
 }
 
 impl Delivery<'_> {
-    fn copy(
-        &mut self,
-        payload: &[u8],
-        used: usize,
-        flight: &[u8],
-        remainder: &mut Vec<u8>,
-    ) -> usize {
+    fn copy(&mut self, payload: &[u8], used: usize, remainder: &mut Vec<u8>) -> usize {
         let n = match self {
-            Self::Deliver(dst) if flight.is_empty() => {
+            Self::Deliver(dst) => {
                 let n = payload.len().min(dst.len() - used);
                 dst[used..used + n].copy_from_slice(&payload[..n]);
                 n
             }
-            _ => 0,
+            Self::BufferOnly => 0,
         };
         remainder.extend_from_slice(&payload[n..]);
         n
@@ -282,11 +278,16 @@ fn receive_records<D>(
     match status.state? {
         ConnectionState::ReadEarlyData(_) => Err(TlsError::EarlyDataUnsupported),
         ConnectionState::ReadTraffic(mut read) => {
+            let delivery = if flight.is_empty() {
+                delivery
+            } else {
+                &mut Delivery::BufferOnly
+            };
             let mut used = 0;
             while let Some(record) = read.next_record() {
                 let record = record?;
                 *cursor += record.discard;
-                used += delivery.copy(record.payload, used, flight, remainder);
+                used += delivery.copy(record.payload, used, remainder);
             }
             Ok(if used == 0 {
                 Inbound::Continue
@@ -405,11 +406,9 @@ impl Session {
                 }
                 Inbound::NeedInput => return Ok(None),
                 Inbound::Flush(flight) => {
-                    let guard = self.abort_on_drop();
                     self.output
-                        .send_flight(fd, &flight, &self.tls, deadline)
+                        .send_flight(fd, &flight, &self.tls, self.abort_on_drop(), deadline)
                         .await?;
-                    guard.complete();
                     if let Some(n) = delivery.drain(input) {
                         return Ok(Some(n));
                     }
