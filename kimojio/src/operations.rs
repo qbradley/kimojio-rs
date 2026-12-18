@@ -1676,6 +1676,7 @@ impl<T: 'static> TaskHandle<T> {
     /// Schedule the task for cancellation. The runtime drops its future instead
     /// of polling it again. Joining the task returns [`TaskHandleError::Panic`]
     /// with the message `"Task aborted"`. Completed tasks are unaffected.
+    /// If a destructor panics during cancellation, the panic unwinds the runtime.
     pub fn abort(&self) {
         let mut task_state = TaskState::get();
         task_state.abort_task(self.wait.source().unwrap().task())
