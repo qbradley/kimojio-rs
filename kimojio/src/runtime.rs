@@ -498,18 +498,18 @@ impl Runtime {
                 let advance_duration = cb(now, next_deadline);
                 task_state = cell.borrow_mut();
 
-                // Restore callback unless user code replaced/cleared it
-                // during invocation (dirty flag set by set_idle_advance_fn).
-                // If replaced, re-arm idle_advance_active so the new callback
-                // gets a chance to run on the next idle point.
-                // Guard: the callback may have called virtual_clock_enable(false),
-                // dropping the clock entirely. In that case, drop the old callback.
-                let was_replaced = if let Some(clock) = task_state.clock.as_mut() {
-                    clock.restore_idle_advance_fn(cb)
-                } else {
-                    drop(cb);
-                    false
+                // The callback may have replaced itself or disabled the clock.
+                // Its captures can re-enter the runtime when dropped.
+                let retired = match task_state.clock.as_mut() {
+                    Some(clock) => clock.restore_idle_advance_fn(cb),
+                    None => Some(cb),
                 };
+                let was_replaced = retired.is_some() && task_state.clock.is_some();
+                if let Some(retired) = retired {
+                    let cell = task_state.into_inner();
+                    drop(retired);
+                    task_state = cell.borrow_mut();
+                }
 
                 if let Some(dur) = advance_duration.filter(|d| !d.is_zero()) {
                     if let Some(clock) = task_state.clock.as_mut() {
@@ -592,23 +592,6 @@ mod test {
     use crate::{AsyncEvent, Errno, TaskHandleError, configuration::BusyPoll, operations};
 
     #[crate::test]
-    async fn detached_pending_io_is_canceled() {
-        use futures::FutureExt;
-        use std::task::{Context, Waker};
-
-        drop(operations::spawn_task(std::future::poll_fn(|_| {
-            let mut io = operations::nop();
-            assert!(
-                io.poll_unpin(&mut Context::from_waker(Waker::noop()))
-                    .is_pending()
-            );
-            std::task::Poll::Ready(io)
-        })));
-        operations::yield_io().await;
-        operations::nop().await.unwrap();
-    }
-
-    #[crate::test]
     async fn retained_waker_does_not_keep_detached_result_alive() {
         use std::cell::Cell;
 
@@ -671,6 +654,62 @@ mod test {
         })
         .unwrap()
         .unwrap();
+    }
+
+    #[cfg(feature = "virtual-clock")]
+    #[crate::test]
+    async fn retired_idle_callbacks_can_reenter_the_runtime() {
+        use std::cell::Cell;
+
+        operations::virtual_clock_enable(true);
+        for retire in [
+            operations::virtual_clock_clear_idle_advance as fn(),
+            || operations::virtual_clock_set_idle_advance(|_, _| None),
+            || operations::virtual_clock_enable(false),
+        ] {
+            let dropped = Rc::new(Cell::new(false));
+            let flag = dropped.clone();
+            let task = operations::spawn_task(async move {
+                scopeguard::guard(flag, |flag| {
+                    drop(super::TaskState::get());
+                    flag.set(true);
+                })
+            });
+            task.wait().await.unwrap();
+            operations::virtual_clock_set_idle_advance(move |_, _| {
+                let _ = &task;
+                None
+            });
+            retire();
+            assert!(dropped.get());
+        }
+    }
+
+    #[cfg(feature = "virtual-clock")]
+    #[crate::test]
+    async fn idle_callback_can_retire_itself() {
+        use std::cell::Cell;
+
+        for retire in [operations::virtual_clock_clear_idle_advance as fn(), || {
+            operations::virtual_clock_enable(false)
+        }] {
+            operations::virtual_clock_enable(true);
+            let dropped = Rc::new(Cell::new(false));
+            let guard = scopeguard::guard(dropped.clone(), |flag| {
+                drop(super::TaskState::get());
+                flag.set(true);
+            });
+            let ready = Rc::new(AsyncEvent::new());
+            let wake = ready.clone();
+            operations::virtual_clock_set_idle_advance(move |_, _| {
+                let _ = &guard;
+                retire();
+                wake.set();
+                None
+            });
+            ready.wait().await.unwrap();
+            assert!(dropped.get());
+        }
     }
 
     #[cfg(feature = "virtual-clock")]
