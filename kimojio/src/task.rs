@@ -262,7 +262,25 @@ impl Task {
     }
 
     pub(crate) fn poll(&self, cx: &mut std::task::Context) -> std::task::Poll<()> {
+        if self.get_state() == TaskReadyState::Aborted {
+            // A combinator need not poll any of its children when the task wakes.
+            self.abort_with("Task aborted");
+            return std::task::Poll::Ready(());
+        }
         self.active_state.use_mut(|state| state.as_mut().poll(cx))
+    }
+
+    pub(crate) fn abort_with(&self, message: &'static str) {
+        // An error never writes to the caller's output pointer, so the placeholder
+        // future's output type does not need to match the original task's.
+        let failed = TaskFuture::<std::future::Pending<()>>::Result {
+            result: Some(Err(Box::new(message))),
+        };
+        let old = self
+            .active_state
+            .use_mut(|state| std::mem::replace(state, Box::pin(failed)));
+        // Release the cell before running user destructors and cancelling I/O.
+        drop(old);
     }
 
     pub(crate) fn result<T>(&self) -> Option<Result<T, Box<dyn std::any::Any + Send + 'static>>> {
@@ -830,7 +848,10 @@ impl TaskState {
         }
 
         if let Some(task) = self.ready_task_list_cpu.pop_front() {
-            if task.get_state() != TaskReadyState::Aborted {
+            if !matches!(
+                task.get_state(),
+                TaskReadyState::Aborted | TaskReadyState::Complete
+            ) {
                 task.set_state(TaskReadyState::Running);
             }
             self.stats.increment_tasks_polled_cpu();
@@ -850,8 +871,7 @@ impl TaskState {
     pub fn abort_task(&mut self, task: Rc<Task>) {
         match task.get_state() {
             TaskReadyState::Suspend => {
-                // If tasks is suspended, mark it aborted and schedule it so the
-                // cancelation can be turned into a panic
+                // Run cancellation in the target task's context.
                 task.set_state(TaskReadyState::Aborted);
                 self.schedule_io_internal(task);
             }
@@ -859,7 +879,7 @@ impl TaskState {
                 // if you abort yourself, then just panic
                 panic!("Task aborted");
             }
-            // Ready tasks are scheduled to run, mark it panic but don't schedule
+            // Ready tasks already have a queue entry.
             TaskReadyState::Ready => {
                 task.set_state(TaskReadyState::Aborted);
             }

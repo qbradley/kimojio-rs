@@ -9,7 +9,7 @@ use rustix_uring::Errno;
 use crate::{
     Completion, CompletionState, OwnedFd, RuntimeHandle,
     configuration::{BusyPoll, Configuration, ExitBehavior},
-    task::{FutureOrResult, Task, TaskReadyState, TaskState},
+    task::{Task, TaskReadyState, TaskState},
     task_ref::create_waker,
     task_state_cell::TaskStateCellRef,
     timer::Timer,
@@ -21,6 +21,8 @@ fn poll_task(task: Rc<Task>, mut task_state: TaskStateCellRef<'_>) -> TaskStateC
         // A running task could get "woken" while running, and then complete without
         // suspending.  In that case we should not repoll the task as it has nothing
         // to do.
+        // This stale queue entry may hold the last reference to the result.
+        task_state.completed_tasks.push_back(task);
         return task_state;
     }
 
@@ -213,24 +215,16 @@ pub(crate) fn submit_and_complete_io_all(
     busy_poll: bool,
 ) -> TaskStateCellRef<'_> {
     task_state = submit_and_complete_io(task_state, busy_poll, true);
-    task_state = submit_and_complete_io(task_state, busy_poll, false);
+    submit_and_complete_io(task_state, busy_poll, false)
+}
 
-    // If there are any completed tasks, we drop them with task_state_ref
-    // released in case their drop implementations try to call TaskState::get().
-    // At this point, no tasks are referenced from this call stack so any
-    // references to the task that remain would be from a TaskHandle if any,
-    // which can also safely be referenced since we do not use them except from
-    // user code which is polled outside the TaskState lock.
+fn drop_completed_tasks(mut task_state: TaskStateCellRef<'_>) -> TaskStateCellRef<'_> {
+    // Result destructors can borrow TaskState and make other tasks runnable.
     if !task_state.completed_tasks.is_empty() {
-        // temporarily replace completed_tasks with an empty vec
         let mut completed_tasks = std::mem::take(&mut task_state.completed_tasks);
-        // drop our reference to task_state
         let task_state_cell = task_state.into_inner();
-        // drop the tasks
         completed_tasks.clear();
-        // reborrow task state
         task_state = task_state_cell.borrow_mut();
-        // put back the (now empty) completed_tasks vec so we can re-use the allocated capacity
         task_state.completed_tasks = completed_tasks;
     }
 
@@ -469,6 +463,9 @@ impl Runtime {
                 }
             }
 
+            // Release detached results before advancing time or sleeping for I/O.
+            task_state = drop_completed_tasks(task_state);
+
             // If tasks were polled, they may have registered new timers —
             // the callback might have something to advance to now.
             #[cfg(feature = "virtual-clock")]
@@ -538,15 +535,8 @@ impl Runtime {
 
         // Runtime shutdown teardown.
         //
-        // iterate every Task in `task_state.tasks` (which transitively reaches
-        // all Rc<Task>s — the ready queues and any waker-held Rc<Task>s all
-        // reference tasks registered here) and replace each task's future with
-        // a shutdown sentinel. Dropping the original future (via the
-        // std::mem::replace) happens while the io_uring rings are still alive,
-        // so any inner RingFuture::Drop can successfully cancel and drain its
-        // pending I/O. After the swap every task holds a `ShutdownFuture` that
-        // can never resume any I/O and whose `result()` reports a shutdown
-        // panic if queried.
+        // Drop pending futures while the rings can still cancel and drain I/O.
+        // Surviving handles retain a shutdown error instead of a live future.
 
         let tasks_snapshot: Vec<Rc<Task>> =
             task_state.tasks.iter().map(|(_, t)| t.clone()).collect();
@@ -568,15 +558,7 @@ impl Runtime {
                 TaskState::get().current_task = None;
             });
 
-            // `std::mem::replace` returns the old future as the closure's
-            // output; we drop it *after* `use_mut` releases its recursion
-            // guard. RingFuture::Drop inside the old future only touches
-            // TaskState (not Task::active_state) so there is no re-entrant
-            // borrow of this cell.
-            let old_future = other_task
-                .active_state
-                .use_mut(|state| std::mem::replace(state, ShutdownFuture::new_pinned()));
-            drop(old_future);
+            other_task.abort_with("task aborted: runtime shutdown while I/O or wait was pending");
         }
         drop(tasks_snapshot);
 
@@ -592,53 +574,6 @@ impl Runtime {
         drop(old_state);
 
         result
-    }
-}
-
-/// A no-op [`FutureOrResult`] used to replace a task's future during runtime
-/// shutdown. Swapping in a `ShutdownFuture` causes the task's real future
-/// (and any in-flight I/O inside it) to be dropped while the io_uring rings
-/// are still alive, and guarantees that any surviving `TaskHandle::result()`
-/// call produces a well-formed `Some(Err(_))` "panic" result rather than
-/// reading through freed memory.
-struct ShutdownFuture {
-    // Pre-packaged panic value returned once from `result()` and `None`
-    // thereafter, matching `TaskFuture::<F>::Result`'s one-shot contract.
-    result: Option<Box<dyn std::any::Any + Send + 'static>>,
-}
-
-impl ShutdownFuture {
-    fn new_pinned() -> std::pin::Pin<Box<dyn FutureOrResult>> {
-        Box::pin(ShutdownFuture {
-            result: Some(Box::new(
-                "task aborted: runtime shutdown while I/O or wait was pending",
-            )),
-        })
-    }
-}
-
-// ShutdownFuture has no self-referential state, so pinning is a no-op.
-impl Unpin for ShutdownFuture {}
-
-impl FutureOrResult for ShutdownFuture {
-    fn poll(
-        self: std::pin::Pin<&mut Self>,
-        _cx: &mut std::task::Context<'_>,
-    ) -> std::task::Poll<()> {
-        // The runtime never polls tasks after the event loop has exited, and
-        // this sentinel is only installed during that teardown. A poll here
-        // would indicate a logic bug elsewhere.
-        panic!("ShutdownFuture must not be polled");
-    }
-
-    unsafe fn result(
-        self: std::pin::Pin<&mut Self>,
-        _out_value: *mut (),
-    ) -> Option<Result<(), Box<dyn std::any::Any + Send + 'static>>> {
-        // We never write to `out_value`, so the caller's `F::Output` type
-        // does not need to match anything in particular — the soundness of
-        // `Task::result::<T>()` is preserved for every `T`.
-        std::pin::Pin::into_inner(self).result.take().map(Err)
     }
 }
 

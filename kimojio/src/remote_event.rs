@@ -20,10 +20,7 @@ use std::{
 use rustix::event::{EventfdFlags, eventfd};
 use rustix_uring::{opcode, types};
 
-use crate::{
-    ChannelError, Errno, HandleTable, Index, OwnedFd,
-    task::{TaskReadyState, TaskState},
-};
+use crate::{ChannelError, Errno, HandleTable, Index, OwnedFd, task::TaskState};
 
 /// Creates a coalescing event on the current Kimojio runtime.
 ///
@@ -226,13 +223,6 @@ impl RemoteEventReceiver {
             }
         });
         poll_fn(|cx| {
-            if TaskState::get()
-                .current_task
-                .as_ref()
-                .is_some_and(|task| task.get_state() == TaskReadyState::Aborted)
-            {
-                panic!("Task aborted");
-            }
             if let Poll::Ready(result) = self.take_notification() {
                 return Poll::Ready(result);
             }
@@ -618,6 +608,49 @@ mod tests {
             }
             other => panic!("expected an aborted task to join, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn abort_completes_task_with_nested_wait() {
+        use futures::{StreamExt, stream::FuturesUnordered};
+
+        let configuration = crate::configuration::Configuration::new()
+            .set_exit_behavior(crate::configuration::ExitBehavior::WhenMainTaskCompletes);
+        crate::run_with_configuration(
+            0,
+            async {
+                let (tx, mut rx) = remote_event();
+                let task = operations::spawn_task(async move {
+                    let mut waits = FuturesUnordered::new();
+                    waits.push(rx.wait());
+                    waits.next().await
+                });
+                operations::yield_io().await;
+                task.abort();
+                operations::yield_io().await;
+                assert!(task.is_complete());
+                assert!(tx.is_closed());
+                let Err(crate::TaskHandleError::Panic(payload)) = task.await else {
+                    panic!("expected an aborted task");
+                };
+                assert_eq!(payload.downcast_ref::<&str>(), Some(&"Task aborted"));
+            },
+            configuration,
+        )
+        .unwrap()
+        .unwrap();
+    }
+
+    #[crate::test]
+    async fn detached_result_drops_before_runtime_sleeps() {
+        let (tx, mut rx) = remote_event();
+        drop(operations::spawn_task(async move { tx }));
+        let deadline = Instant::now() + Duration::from_secs(1);
+        assert_eq!(
+            operations::timeout_at(deadline, rx.wait()).await,
+            Ok(Err(ChannelError::Closed))
+        );
+        assert!(Instant::now() < deadline, "only the timeout woke the task");
     }
 
     #[test]
