@@ -484,6 +484,8 @@ impl Runtime {
                     .clock
                     .as_ref()
                     .is_some_and(|c| c.has_idle_advance_fn())
+                // Let the next nonblocking I/O pass dispatch pending notifications first.
+                && !task_state.remote_events.as_ref().is_some_and(|events| events.has_pending())
             {
                 let (mut cb, now, next_deadline) = {
                     let clock = task_state.clock.as_mut().unwrap();
@@ -558,7 +560,13 @@ impl Runtime {
                 TaskState::get().current_task = None;
             });
 
-            other_task.abort_with("task aborted: runtime shutdown while I/O or wait was pending");
+            let reason = if other_task.get_state() == TaskReadyState::Aborted {
+                "Task aborted"
+            } else {
+                "task aborted: runtime shutdown while I/O or wait was pending"
+            };
+            other_task.abort_with(reason);
+            other_task.finish();
         }
         drop(tasks_snapshot);
 
@@ -582,6 +590,103 @@ mod test {
     use std::rc::Rc;
 
     use crate::{AsyncEvent, Errno, TaskHandleError, configuration::BusyPoll, operations};
+
+    #[crate::test]
+    async fn detached_pending_io_is_canceled() {
+        use futures::FutureExt;
+        use std::task::{Context, Waker};
+
+        drop(operations::spawn_task(std::future::poll_fn(|_| {
+            let mut io = operations::nop();
+            assert!(
+                io.poll_unpin(&mut Context::from_waker(Waker::noop()))
+                    .is_pending()
+            );
+            std::task::Poll::Ready(io)
+        })));
+        operations::yield_io().await;
+        operations::nop().await.unwrap();
+    }
+
+    #[crate::test]
+    async fn retained_waker_does_not_keep_detached_result_alive() {
+        use std::cell::Cell;
+
+        for detach_first in [true, false] {
+            let saved = Rc::new(Cell::new(None));
+            let slot = saved.clone();
+            let (tx, mut rx) = operations::remote_event();
+            let task = operations::spawn_task(async move {
+                std::future::poll_fn(|cx| {
+                    slot.set(Some(cx.waker().clone()));
+                    std::task::Poll::Ready(())
+                })
+                .await;
+                tx
+            });
+            if !detach_first {
+                task.wait().await.unwrap();
+            }
+            drop(task);
+            operations::yield_io().await;
+            assert!(matches!(
+                futures::poll!(std::pin::pin!(rx.wait())),
+                std::task::Poll::Ready(Err(_))
+            ));
+            saved.take().unwrap().wake();
+        }
+    }
+
+    #[test]
+    fn shutdown_completes_surviving_handles() {
+        let configuration = crate::Configuration::new()
+            .set_exit_behavior(crate::configuration::ExitBehavior::WhenMainTaskCompletes);
+        let (aborted, pending) = crate::run_with_configuration(
+            0,
+            async {
+                let aborted = operations::spawn_task(std::future::pending::<()>());
+                let pending = operations::spawn_task(std::future::pending::<()>());
+                operations::yield_io().await;
+                aborted.abort();
+                (aborted, pending)
+            },
+            configuration,
+        )
+        .unwrap()
+        .unwrap();
+        assert!(aborted.is_complete() && pending.is_complete());
+        crate::run(0, async move {
+            for (handle, expected) in [
+                (aborted, "Task aborted"),
+                (
+                    pending,
+                    "task aborted: runtime shutdown while I/O or wait was pending",
+                ),
+            ] {
+                let Err(TaskHandleError::Panic(payload)) = handle.await else {
+                    panic!("expected shutdown error");
+                };
+                assert_eq!(payload.downcast_ref::<&str>(), Some(&expected));
+            }
+        })
+        .unwrap()
+        .unwrap();
+    }
+
+    #[cfg(feature = "virtual-clock")]
+    #[crate::test]
+    async fn remote_wake_precedes_idle_advance() {
+        use std::time::Duration;
+
+        operations::virtual_clock_enable(true);
+        operations::virtual_clock_set_idle_advance(|_, _| Some(Duration::from_secs(1)));
+        let start = operations::virtual_clock_now();
+        let (tx, mut rx) = operations::remote_event();
+        drop(operations::spawn_task(async move { tx.notify().unwrap() }));
+        rx.wait().await.unwrap();
+        assert_eq!(operations::virtual_clock_now(), start);
+        operations::virtual_clock_enable(false);
+    }
 
     #[crate::test]
     async fn task_spawn_panic_test() {

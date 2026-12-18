@@ -1646,6 +1646,14 @@ pin_project_lite::pin_project! {
         wait: crate::async_event::WaitFuture<TaskSource>,
         _marker: PhantomData<T>,
     }
+
+    impl<T: 'static> PinnedDrop for TaskHandle<T> {
+        fn drop(this: Pin<&mut Self>) {
+            if let Some(source) = this.wait.source() {
+                source.task.detach();
+            }
+        }
+    }
 }
 
 impl<T: 'static> TaskHandle<T> {

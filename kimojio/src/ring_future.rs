@@ -318,14 +318,14 @@ impl<'a, T: Unpin, C: MakeResult<T>> Drop for RingFuture<'a, T, C> {
                 &completion.state,
                 &completion.owned_resources,
             ) {
-                let current_task = task_state.current_task.as_ref().unwrap();
-                let task_id = current_task.task_index;
-                task_state.write_event(
-                    task_id,
-                    Events::FutureCanceled {
-                        activity_id: current_task.activity_id.get(),
-                    },
-                );
+                if let Some(current_task) = &task_state.current_task {
+                    task_state.write_event(
+                        current_task.task_index,
+                        Events::FutureCanceled {
+                            activity_id: current_task.activity_id.get(),
+                        },
+                    );
+                }
 
                 while pending_io_with_borrowed_resources::<T>(
                     &completion.state,

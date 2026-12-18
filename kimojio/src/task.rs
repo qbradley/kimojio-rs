@@ -150,7 +150,8 @@ pub struct Task {
     // The tenant_id associated with this task, for tracing.
     pub tenant_id: Cell<uuid::Uuid>,
 
-    pub(crate) active_state: MutInPlaceCell<Pin<Box<dyn FutureOrResult>>>,
+    active_state: MutInPlaceCell<Option<Pin<Box<dyn FutureOrResult>>>>,
+    detached: Cell<bool>,
 
     // The identifier of this task.
     pub task_index: u16,
@@ -249,7 +250,8 @@ impl Task {
         Rc::new(Task {
             activity_id: Cell::new(activity_id),
             tenant_id: Cell::new(tenant_id),
-            active_state: MutInPlaceCell::new(future),
+            active_state: MutInPlaceCell::new(Some(future)),
+            detached: Cell::new(false),
             ready: Cell::new(TaskReadyState::Ready),
             joining_tasks: WaitList::new(),
             task_index,
@@ -267,7 +269,8 @@ impl Task {
             self.abort_with("Task aborted");
             return std::task::Poll::Ready(());
         }
-        self.active_state.use_mut(|state| state.as_mut().poll(cx))
+        self.active_state
+            .use_mut(|state| state.as_mut().unwrap().as_mut().poll(cx))
     }
 
     pub(crate) fn abort_with(&self, message: &'static str) {
@@ -278,13 +281,45 @@ impl Task {
         };
         let old = self
             .active_state
-            .use_mut(|state| std::mem::replace(state, Box::pin(failed)));
+            .use_mut(|state| state.replace(Box::pin(failed)));
         // Release the cell before running user destructors and cancelling I/O.
         drop(old);
     }
 
+    pub(crate) fn detach(&self) {
+        self.detached.set(true);
+        if self.get_state() == TaskReadyState::Complete {
+            self.discard_result();
+        }
+    }
+
+    fn discard_result(&self) {
+        // Wakers can outlive the only handle entitled to take the result.
+        let result = self.active_state.use_mut(Option::take);
+        drop(result);
+    }
+
+    pub(crate) fn finish(&self) {
+        debug_assert_ne!(self.get_state(), TaskReadyState::Complete);
+        self.set_state(TaskReadyState::Complete);
+        if self.detached.get() {
+            self.discard_result();
+        }
+        self.joining_tasks.wake_all();
+    }
+
+    fn start_running(&self) {
+        if !matches!(
+            self.get_state(),
+            TaskReadyState::Aborted | TaskReadyState::Complete
+        ) {
+            self.set_state(TaskReadyState::Running);
+        }
+    }
+
     pub(crate) fn result<T>(&self) -> Option<Result<T, Box<dyn std::any::Any + Send + 'static>>> {
         self.active_state.use_mut(|state| {
+            let state = state.as_mut()?;
             let mut result: MaybeUninit<T> = MaybeUninit::uninit();
             // SAFETY: by construction, result is a pointer to T, and active_state is a TaskFuture<T>
             match unsafe { state.as_mut().result(result.as_mut_ptr() as *mut ()) } {
@@ -804,9 +839,7 @@ impl TaskState {
     }
 
     pub fn complete_task<'a>(cell: &'a TaskStateCell, task: &Task) -> TaskStateCellRef<'a> {
-        debug_assert!(task.get_state() != TaskReadyState::Complete);
-        task.set_state(TaskReadyState::Complete);
-        task.joining_tasks.wake_all();
+        task.finish();
 
         // borrow after updating task state and especially invoking wakers,
         // as this may recursively need to borrow TaskStateCellRef.
@@ -834,10 +867,7 @@ impl TaskState {
     pub fn get_ready(&mut self) -> Option<Rc<Task>> {
         if let Some(task) = self.ready_task_list_io.pop_front() {
             self.stats.increment_tasks_polled_io();
-            let task_ready = task.get_state();
-            if task_ready != TaskReadyState::Aborted && task_ready != TaskReadyState::Complete {
-                task.set_state(TaskReadyState::Running);
-            }
+            task.start_running();
             self.last_ready_cpu = false;
             return Some(task);
         }
@@ -848,12 +878,7 @@ impl TaskState {
         }
 
         if let Some(task) = self.ready_task_list_cpu.pop_front() {
-            if !matches!(
-                task.get_state(),
-                TaskReadyState::Aborted | TaskReadyState::Complete
-            ) {
-                task.set_state(TaskReadyState::Running);
-            }
+            task.start_running();
             self.stats.increment_tasks_polled_cpu();
             self.last_ready_cpu = true;
             Some(task)
