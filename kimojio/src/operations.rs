@@ -1,39 +1,36 @@
 // Copyright (c) Microsoft Corporation.
 // Licensed under the MIT License.
-//! This file implements the futures that I/O and utility functionality
-//! for the uringruntime.
+//! Borrowed writes copy input before submission. Borrowed reads copy completed
+//! bytes back only when polled to completion. Dropping a future requests
+//! cancellation but does not undo I/O that the kernel already performed.
 //!
-//! operations calls need to associate their input lifetimes with the RingFuture
-//! lifetime to ensure that the inputs are not dropped before the future. The
-//! following example checks this for operations::write.
+//! Use [`owned`] to avoid copying payloads. The operation returns the buffer
+//! even on error. Use [`SharedFd`] for repeated I/O without duplicating the fd.
 //!
-//! For futures that get dropped, we cancel the I/O and black the thread
-//! processing completions until the I/O is fully cancelled to ensure no
-//! access-after-free issues. This will stall polling of tasks. To avoid
-//! that, use io_scope for scenarios where dropping RingFuture is expected.
-//!
-//! ```rust,compile_fail
-//! use kimojio::{
-//!     Errno,
-//!     configuration::Configuration,
-//!     operations::{self, OFlags},
-//! };
-//! async fn kimojio_main() -> Result<(), Errno> {
-//!     let flags = OFlags::CREATE | OFlags::RDWR;
-//!     let fd = operations::open(c"/tmp/example.txt", flags, 0o644.into()).await?;
-//!     let buffer = b"I am ub!".to_vec();
-//!     let fut = operations::write(&fd, &buffer);
-//!     drop(buffer);
-//!     let written = fut.await?;
-//!     Ok(())
+//! ```
+//! use kimojio::{Errno, operations::{SharedFd, owned}};
+//! async fn write_header(fd: &SharedFd, body: Vec<u8>) -> Result<usize, Errno> {
+//!     let header = (body.len() as u64).to_le_bytes();
+//!     let (_, result) = owned::writev(fd, (header, body), None).await;
+//!     result
 //! }
-
 //! ```
 //!
+mod borrowed;
+mod messages;
+pub mod owned;
+mod request;
+
+use borrowed::Buffer;
+pub use borrowed::{BorrowedFuture, WriteFuture};
+pub use messages::{RecvMessage, SendMessage, recvmsg, sendmsg};
+use owned::{IoBuf, IoBufMut};
+pub(crate) use request::Request;
+pub use request::{Descriptor, IoFd, SharedFd};
 use std::future::Future;
-use std::io::IoSlice;
+use std::io::{IoSlice, IoSliceMut};
 use std::marker::PhantomData;
-use std::mem::{size_of, size_of_val};
+use std::mem::size_of;
 use std::net::{SocketAddr, SocketAddrV6};
 use std::panic::AssertUnwindSafe;
 use std::pin::Pin;
@@ -45,7 +42,7 @@ use futures::future::FusedFuture;
 use futures::{FutureExt, Stream, StreamExt};
 use libc::{AF_INET, AF_INET6, AF_UNIX, sa_family_t, sockaddr_in, sockaddr_in6, sockaddr_un};
 use rustix::fs::AtFlags;
-use rustix::io_uring::{Mode, MsgHdr, SocketAddrOpaque, iovec};
+use rustix::io_uring::{Mode, SocketAddrOpaque};
 
 pub use crate::remote_event::{RemoteEventReceiver, RemoteEventSender, remote_event};
 pub use rustix::fd::OwnedFd;
@@ -83,17 +80,16 @@ impl<T, R: Future<Output = Result<T, Errno>> + FusedFuture> OperationFuture<T> f
 /// This is equivalent to the `openat(2)` system call with `AT_FDCWD` as the directory fd.
 ///
 /// Returns a future that resolves to the opened file descriptor, or an error.
-pub fn open(filename: &CStr, flags: OFlags, mode: Mode) -> OwnedFdFuture<'_> {
+pub fn open(filename: &CStr, flags: OFlags, mode: Mode) -> OwnedFdFuture<'static> {
     let dirfd = Fd(libc::AT_FDCWD);
-    OwnedFdFuture::new(
-        opcode::OpenAt::new(dirfd, filename.as_ptr())
+    let mut paths = request::Slot::new([Buffer::copy(filename.to_bytes_with_nul(), false)]);
+    let entry = paths.prepare(|paths| {
+        opcode::OpenAt::new(dirfd, paths[0].as_bytes().as_ptr().cast())
             .flags(flags)
             .mode(mode)
-            .build(),
-        -1,
-        None,
-        IOType::Open,
-    )
+            .build()
+    });
+    OwnedFdFuture::with_polled(entry, -1, None, IOType::Open, false, paths.resources(None))
 }
 
 /// Creates a hard link to an existing file.
@@ -102,14 +98,22 @@ pub fn open(filename: &CStr, flags: OFlags, mode: Mode) -> OwnedFdFuture<'_> {
 /// This is equivalent to the `linkat(2)` system call.
 ///
 /// Returns a future that resolves to `()` on success, or an error.
-pub fn link<'a>(oldpath: &'a CStr, newpath: &'a CStr) -> UnitFuture<'a> {
+pub fn link(oldpath: &CStr, newpath: &CStr) -> UnitFuture<'static> {
     let dirfd = Fd(libc::AT_FDCWD);
-    UnitFuture::new(
-        opcode::LinkAt::new(dirfd, oldpath.as_ptr(), dirfd, newpath.as_ptr()).build(),
-        -1,
-        None,
-        IOType::Link,
-    )
+    let mut paths = request::Slot::new([
+        Buffer::copy(oldpath.to_bytes_with_nul(), false),
+        Buffer::copy(newpath.to_bytes_with_nul(), false),
+    ]);
+    let entry = paths.prepare(|paths| {
+        opcode::LinkAt::new(
+            dirfd,
+            paths[0].as_bytes().as_ptr().cast(),
+            dirfd,
+            paths[1].as_bytes().as_ptr().cast(),
+        )
+        .build()
+    });
+    UnitFuture::with_polled(entry, -1, None, IOType::Link, false, paths.resources(None))
 }
 
 /// Creates a symbolic link.
@@ -118,13 +122,27 @@ pub fn link<'a>(oldpath: &'a CStr, newpath: &'a CStr) -> UnitFuture<'a> {
 /// This is equivalent to the `symlinkat(2)` system call.
 ///
 /// Returns a future that resolves to `()` on success, or an error.
-pub fn symlink<'a>(target: &'a CStr, linkpath: &'a CStr) -> UnitFuture<'a> {
+pub fn symlink(target: &CStr, linkpath: &CStr) -> UnitFuture<'static> {
     let dirfd = Fd(libc::AT_FDCWD);
-    UnitFuture::new(
-        opcode::SymlinkAt::new(dirfd, target.as_ptr(), linkpath.as_ptr()).build(),
+    let mut paths = request::Slot::new([
+        Buffer::copy(target.to_bytes_with_nul(), false),
+        Buffer::copy(linkpath.to_bytes_with_nul(), false),
+    ]);
+    let entry = paths.prepare(|paths| {
+        opcode::SymlinkAt::new(
+            dirfd,
+            paths[0].as_bytes().as_ptr().cast(),
+            paths[1].as_bytes().as_ptr().cast(),
+        )
+        .build()
+    });
+    UnitFuture::with_polled(
+        entry,
         -1,
         None,
         IOType::Symlink,
+        false,
+        paths.resources(None),
     )
 }
 
@@ -134,16 +152,15 @@ pub fn symlink<'a>(target: &'a CStr, linkpath: &'a CStr) -> UnitFuture<'a> {
 /// This is equivalent to the `mkdirat(2)` system call.
 ///
 /// Returns a future that resolves to `()` on success, or an error.
-pub fn mkdir(pathname: &CStr, mode: Mode) -> UnitFuture<'_> {
+pub fn mkdir(pathname: &CStr, mode: Mode) -> UnitFuture<'static> {
     let dirfd = Fd(libc::AT_FDCWD);
-    UnitFuture::new(
-        opcode::MkDirAt::new(dirfd, pathname.as_ptr())
+    let mut paths = request::Slot::new([Buffer::copy(pathname.to_bytes_with_nul(), false)]);
+    let entry = paths.prepare(|paths| {
+        opcode::MkDirAt::new(dirfd, paths[0].as_bytes().as_ptr().cast())
             .mode(mode)
-            .build(),
-        -1,
-        None,
-        IOType::Mkdir,
-    )
+            .build()
+    });
+    UnitFuture::with_polled(entry, -1, None, IOType::Mkdir, false, paths.resources(None))
 }
 
 /// Removes an empty directory.
@@ -152,15 +169,21 @@ pub fn mkdir(pathname: &CStr, mode: Mode) -> UnitFuture<'_> {
 /// This is equivalent to `unlinkat(2)` with the `AT_REMOVEDIR` flag.
 ///
 /// Returns a future that resolves to `()` on success, or an error.
-pub fn rmdir(pathname: &CStr) -> UnitFuture<'_> {
+pub fn rmdir(pathname: &CStr) -> UnitFuture<'static> {
     let dirfd = Fd(libc::AT_FDCWD);
-    UnitFuture::new(
-        opcode::UnlinkAt::new(dirfd, pathname.as_ptr())
+    let mut paths = request::Slot::new([Buffer::copy(pathname.to_bytes_with_nul(), false)]);
+    let entry = paths.prepare(|paths| {
+        opcode::UnlinkAt::new(dirfd, paths[0].as_bytes().as_ptr().cast())
             .flags(AtFlags::REMOVEDIR)
-            .build(),
+            .build()
+    });
+    UnitFuture::with_polled(
+        entry,
         -1,
         None,
         IOType::Unlink,
+        false,
+        paths.resources(None),
     )
 }
 
@@ -171,19 +194,7 @@ pub fn rmdir(pathname: &CStr) -> UnitFuture<'_> {
 ///
 /// Returns a `Statx` structure containing the file's metadata, or an error.
 pub async fn stat(filename: &CStr) -> Result<Statx, Errno> {
-    let mut statx = std::mem::MaybeUninit::<Statx>::uninit();
-    stat_internal(filename, statx.as_mut_ptr()).await?;
-    Ok(unsafe { statx.assume_init() })
-}
-
-fn stat_internal<'a>(filename: &'a CStr, statx: *mut Statx) -> UnitFuture<'a> {
-    let dirfd = Fd(libc::AT_FDCWD);
-    UnitFuture::new(
-        opcode::Statx::new(dirfd, filename.as_ptr(), statx).build(),
-        -1,
-        None,
-        IOType::Stat,
-    )
+    stat_at(None, filename).await
 }
 
 /// Retrieves file status information for an open file descriptor.
@@ -193,21 +204,31 @@ fn stat_internal<'a>(filename: &'a CStr, statx: *mut Statx) -> UnitFuture<'a> {
 /// with `AT_EMPTY_PATH`.
 ///
 /// Returns a `Statx` structure containing the file's metadata, or an error.
-pub async fn fstat(fd: &impl AsFd) -> Result<Statx, Errno> {
-    let mut statx = std::mem::MaybeUninit::<Statx>::uninit();
-    fstat_internal(fd, statx.as_mut_ptr()).await?;
-    Ok(unsafe { statx.assume_init() })
+pub async fn fstat(fd: &impl IoFd) -> Result<Statx, Errno> {
+    stat_at(Some(fd.retain()?), c"").await
 }
 
-/// statx(2) - fstat
-/// AT_EMPTY_PATH: If pathname is an empty string, operate on the file referred to by dirfd
-fn fstat_internal<'a>(fd: &impl AsFd, statx: *mut Statx) -> UnitFuture<'a> {
-    let fd = Fd(fd.as_fd().as_raw_fd());
-    let empty_path = c"";
-    let statx_op = opcode::Statx::new(fd, empty_path.as_ptr(), statx)
-        .flags(AtFlags::EMPTY_PATH)
-        .build();
-    UnitFuture::new(statx_op, -1, None, IOType::Stat)
+async fn stat_at(fd: Option<Descriptor>, name: &CStr) -> Result<Statx, Errno> {
+    let raw = fd
+        .as_ref()
+        .map_or(libc::AT_FDCWD, |fd| fd.as_fd().as_raw_fd());
+    let flags = if fd.is_some() {
+        AtFlags::EMPTY_PATH
+    } else {
+        AtFlags::empty()
+    };
+    let mut data = request::Slot::new((
+        Buffer::copy(name.to_bytes_with_nul(), false),
+        std::mem::MaybeUninit::<Statx>::zeroed(),
+    ));
+    let entry = data.prepare(|(name, out)| {
+        opcode::Statx::new(Fd(raw), name.as_bytes().as_ptr().cast(), out.as_mut_ptr())
+            .flags(flags)
+            .build()
+    });
+    UnitFuture::with_polled(entry, raw, None, IOType::Stat, false, data.resources(fd)).await?;
+    // SAFETY: Linux statx returned success and wrote the output before the CQE.
+    Ok(unsafe { data.finish().1.assume_init() })
 }
 
 /// Removes a file.
@@ -216,13 +237,18 @@ fn fstat_internal<'a>(fd: &impl AsFd, statx: *mut Statx) -> UnitFuture<'a> {
 /// If the file has other hard links, the file data remains until all links are removed.
 ///
 /// Returns a future that resolves to `()` on success, or an error.
-pub fn unlink(filename: &CStr) -> UnitFuture<'_> {
+pub fn unlink(filename: &CStr) -> UnitFuture<'static> {
     let dirfd = Fd(libc::AT_FDCWD);
-    UnitFuture::new(
-        opcode::UnlinkAt::new(dirfd, filename.as_ptr()).build(),
+    let mut paths = request::Slot::new([Buffer::copy(filename.to_bytes_with_nul(), false)]);
+    let entry = paths
+        .prepare(|paths| opcode::UnlinkAt::new(dirfd, paths[0].as_bytes().as_ptr().cast()).build());
+    UnitFuture::with_polled(
+        entry,
         -1,
         None,
         IOType::Unlink,
+        false,
+        paths.resources(None),
     )
 }
 
@@ -232,13 +258,28 @@ pub fn unlink(filename: &CStr) -> UnitFuture<'_> {
 /// atomically replaced. This is equivalent to the `renameat(2)` system call.
 ///
 /// Returns a future that resolves to `()` on success, or an error.
-pub fn rename<'a>(oldpath: &'a CStr, newpath: &'a CStr) -> UnitFuture<'a> {
+pub fn rename(oldpath: &CStr, newpath: &CStr) -> UnitFuture<'static> {
     let dirfd = Fd(libc::AT_FDCWD);
-    UnitFuture::new(
-        opcode::RenameAt::new(dirfd, oldpath.as_ptr(), dirfd, newpath.as_ptr()).build(),
+    let mut paths = request::Slot::new([
+        Buffer::copy(oldpath.to_bytes_with_nul(), false),
+        Buffer::copy(newpath.to_bytes_with_nul(), false),
+    ]);
+    let entry = paths.prepare(|paths| {
+        opcode::RenameAt::new(
+            dirfd,
+            paths[0].as_bytes().as_ptr().cast(),
+            dirfd,
+            paths[1].as_bytes().as_ptr().cast(),
+        )
+        .build()
+    });
+    UnitFuture::with_polled(
+        entry,
         -1,
         None,
         IOType::Rename,
+        false,
+        paths.resources(None),
     )
 }
 
@@ -248,32 +289,16 @@ pub fn rename<'a>(oldpath: &'a CStr, newpath: &'a CStr) -> UnitFuture<'a> {
 /// to optimize accordingly. This is equivalent to the `fadvise64(2)` system call.
 ///
 /// Returns a future that resolves to `()` on success, or an error.
-pub fn fadvise(fd: &impl AsFd, offset: u64, len: u64, advice: Advice) -> UnitFuture<'_> {
-    let fd = fd.as_fd().as_raw_fd();
-    UnitFuture::new(
-        opcode::Fadvise::new(Fd(fd), len as u32, advice)
+pub fn fadvise(fd: &impl IoFd, offset: u64, len: u64, advice: Advice) -> UnitFuture<'static> {
+    request::descriptor(fd, IOType::FAdvise, |fd| {
+        opcode::Fadvise::new(fd, len as u32, advice)
             .offset(offset)
-            .build(),
-        fd,
-        None,
-        IOType::FAdvise,
-    )
+            .build()
+    })
 }
 
-/// Provides advice to the kernel about memory access patterns.
-///
-/// Announces an intention to access memory in a specific pattern, allowing the kernel
-/// to optimize accordingly. This is equivalent to the `madvise(2)` system call.
-///
-/// Returns a future that resolves to `()` on success, or an error.
-pub fn madvise(addr: *const libc::c_void, len: u64, advice: Advice) -> UnitFuture<'static> {
-    UnitFuture::new(
-        opcode::Madvise::new(addr, len as u32, advice).build(),
-        -1,
-        None,
-        IOType::MAdvise,
-    )
-}
+mod mapping;
+pub use mapping::{Mapping, madvise};
 
 /// Pre-allocates or deallocates space for a file.
 ///
@@ -282,17 +307,13 @@ pub fn madvise(addr: *const libc::c_void, len: u64, advice: Advice) -> UnitFutur
 /// to the `fallocate(2)` system call.
 ///
 /// Returns a future that resolves to `()` on success, or an error.
-pub fn fallocate(fd: &impl AsFd, mode: i32, offset: u64, len: u64) -> UnitFuture<'_> {
-    let fd = fd.as_fd().as_raw_fd();
-    UnitFuture::new(
-        opcode::Fallocate::new(Fd(fd), len)
+pub fn fallocate(fd: &impl IoFd, mode: i32, offset: u64, len: u64) -> UnitFuture<'static> {
+    request::descriptor(fd, IOType::FAllocate, |fd| {
+        opcode::Fallocate::new(fd, len)
             .mode(mode)
             .offset(offset)
-            .build(),
-        fd,
-        None,
-        IOType::FAllocate,
-    )
+            .build()
+    })
 }
 
 /// Creates a new socket.
@@ -337,14 +358,10 @@ pub async fn socket(
 /// This is equivalent to the `accept(2)` system call.
 ///
 /// Returns a future that resolves to the new connected socket file descriptor, or an error.
-pub fn accept(fd: &impl AsFd) -> OwnedFdFuture<'_> {
-    let fd = fd.as_fd().as_raw_fd();
-    OwnedFdFuture::new(
-        opcode::Accept::new(Fd(fd), std::ptr::null_mut(), std::ptr::null_mut()).build(),
-        fd,
-        None,
-        IOType::Accept,
-    )
+pub fn accept(fd: &impl IoFd) -> OwnedFdFuture<'static> {
+    request::descriptor(fd, IOType::Accept, |fd| {
+        opcode::Accept::new(fd, std::ptr::null_mut(), std::ptr::null_mut()).build()
+    })
 }
 
 /// Shuts down part or all of a full-duplex connection.
@@ -353,14 +370,10 @@ pub fn accept(fd: &impl AsFd) -> OwnedFdFuture<'_> {
 /// This is equivalent to the `shutdown(2)` system call.
 ///
 /// Returns a future that resolves to `()` on success, or an error.
-pub fn shutdown(fd: &impl AsFd, how: i32) -> UnitFuture<'_> {
-    let fd = fd.as_fd().as_raw_fd();
-    UnitFuture::new(
-        opcode::Shutdown::new(Fd(fd), how).build(),
-        fd,
-        None,
-        IOType::Shutdown,
-    )
+pub fn shutdown(fd: &impl IoFd, how: i32) -> UnitFuture<'static> {
+    request::descriptor(fd, IOType::Shutdown, |fd| {
+        opcode::Shutdown::new(fd, how).build()
+    })
 }
 
 /// Synchronizes a file's in-core state with storage.
@@ -369,9 +382,8 @@ pub fn shutdown(fd: &impl AsFd, how: i32) -> UnitFuture<'_> {
 /// This ensures data durability. This is equivalent to the `fsync(2)` system call.
 ///
 /// Returns a future that resolves to `()` on success, or an error.
-pub fn fsync(fd: &impl AsFd) -> UnitFuture<'_> {
-    let fd = fd.as_fd().as_raw_fd();
-    UnitFuture::new(opcode::Fsync::new(Fd(fd)).build(), fd, None, IOType::Fsync)
+pub fn fsync(fd: &impl IoFd) -> UnitFuture<'static> {
+    request::descriptor(fd, IOType::Fsync, |fd| opcode::Fsync::new(fd).build())
 }
 
 /// Synchronizes a range of a file's data with storage.
@@ -381,16 +393,10 @@ pub fn fsync(fd: &impl AsFd) -> UnitFuture<'_> {
 /// This is equivalent to the `sync_file_range(2)` system call.
 ///
 /// Returns a future that resolves to `()` on success, or an error.
-pub fn sync_file_range(fd: &impl AsFd, offset: u64, len: u32) -> UnitFuture<'_> {
-    let fd = fd.as_fd().as_raw_fd();
-    UnitFuture::new(
-        opcode::SyncFileRange::new(Fd(fd), len)
-            .offset(offset)
-            .build(),
-        fd,
-        None,
-        IOType::SyncFileRange,
-    )
+pub fn sync_file_range(fd: &impl IoFd, offset: u64, len: u32) -> UnitFuture<'static> {
+    request::descriptor(fd, IOType::SyncFileRange, |fd| {
+        opcode::SyncFileRange::new(fd, len).offset(offset).build()
+    })
 }
 
 /// Binds a socket to a local address.
@@ -487,7 +493,7 @@ fn sockaddr_from_socketaddr_unix(addr: &SocketAddrUnix) -> (sockaddr_un, usize) 
 /// This is used for connecting to Unix domain sockets (both path-based and abstract).
 ///
 /// Returns `Ok(())` on successful connection, or an error.
-pub async fn connect_unix(fd: &impl AsFd, addr: &SocketAddrUnix) -> Result<(), Errno> {
+pub async fn connect_unix(fd: &impl IoFd, addr: &SocketAddrUnix) -> Result<(), Errno> {
     connect_unix_with_timeout(fd, addr, None).await
 }
 
@@ -504,7 +510,7 @@ pub async fn connect_unix(fd: &impl AsFd, addr: &SocketAddrUnix) -> Result<(), E
 ///
 /// Returns `Ok(())` on successful connection, or an error.
 pub async fn connect_unix_with_deadline(
-    fd: &impl AsFd,
+    fd: &impl IoFd,
     addr: &SocketAddrUnix,
     deadline: Option<Instant>,
 ) -> Result<(), Errno> {
@@ -518,20 +524,12 @@ pub async fn connect_unix_with_deadline(
 ///
 /// Returns `Ok(())` on successful connection, or an error.
 pub async fn connect_unix_with_timeout(
-    fd: &impl AsFd,
+    fd: &impl IoFd,
     addr: &SocketAddrUnix,
     timeout: Option<Duration>,
 ) -> Result<(), Errno> {
-    let fd = fd.as_fd().as_raw_fd();
-    let (addr, addrlen) = sockaddr_from_socketaddr_unix(addr);
-    let addr = core::ptr::addr_of!(addr) as *const SocketAddrOpaque;
-    UnitFuture::new(
-        opcode::Connect::new(Fd(fd), addr, addrlen as u32).build(),
-        fd,
-        timeout,
-        IOType::Connect,
-    )
-    .await
+    let (addr, len) = sockaddr_from_socketaddr_unix(addr);
+    connect_address(fd, addr, len, timeout).await
 }
 
 /// Connects a socket to a peer address.
@@ -540,7 +538,7 @@ pub async fn connect_unix_with_timeout(
 /// Supports both IPv4 and IPv6 addresses.
 ///
 /// Returns `Ok(())` on successful connection, or an error.
-pub async fn connect(fd: &impl AsFd, addr: &SocketAddr) -> Result<(), Errno> {
+pub async fn connect(fd: &impl IoFd, addr: &SocketAddr) -> Result<(), Errno> {
     connect_with_timeout(fd, addr, None).await
 }
 
@@ -567,7 +565,7 @@ fn timeout_from_deadline(deadline: Option<Instant>) -> Result<Option<Duration>, 
 ///
 /// Returns `Ok(())` on successful connection, or an error.
 pub async fn connect_with_deadline(
-    fd: &impl AsFd,
+    fd: &impl IoFd,
     addr: &SocketAddr,
     deadline: Option<Instant>,
 ) -> Result<(), Errno> {
@@ -581,37 +579,58 @@ pub async fn connect_with_deadline(
 ///
 /// Returns `Ok(())` on successful connection, or an error.
 pub async fn connect_with_timeout(
-    fd: &impl AsFd,
+    fd: &impl IoFd,
     addr: &SocketAddr,
     timeout: Option<Duration>,
 ) -> Result<(), Errno> {
-    let fd = fd.as_fd().as_raw_fd();
     match addr {
         SocketAddr::V4(addr) => {
-            let addr = sockaddr_from_socketaddr(addr);
-            let addrlen = size_of_val(&addr) as u32;
-            let addr = core::ptr::addr_of!(addr) as *const SocketAddrOpaque;
-            UnitFuture::new(
-                opcode::Connect::new(Fd(fd), addr, addrlen).build(),
+            connect_address(
                 fd,
+                sockaddr_from_socketaddr(addr),
+                size_of::<sockaddr_in>(),
                 timeout,
-                IOType::Connect,
             )
             .await
         }
         SocketAddr::V6(addr) => {
-            let addr = sockaddr6_from_socketaddrv6(addr);
-            let addrlen = size_of_val(&addr) as u32;
-            let addr = core::ptr::addr_of!(addr) as *const SocketAddrOpaque;
-            UnitFuture::new(
-                opcode::Connect::new(Fd(fd), addr, addrlen).build(),
+            connect_address(
                 fd,
+                sockaddr6_from_socketaddrv6(addr),
+                size_of::<sockaddr_in6>(),
                 timeout,
-                IOType::Connect,
             )
             .await
         }
     }
+}
+
+async fn connect_address<A: 'static>(
+    fd: &impl IoFd,
+    addr: A,
+    len: usize,
+    timeout: Option<Duration>,
+) -> Result<(), Errno> {
+    let fd = fd.retain()?;
+    let raw = fd.as_fd().as_raw_fd();
+    let mut data = request::Slot::new(addr);
+    let entry = data.prepare(|addr| {
+        opcode::Connect::new(
+            Fd(raw),
+            std::ptr::from_ref(addr).cast::<SocketAddrOpaque>(),
+            len as u32,
+        )
+        .build()
+    });
+    UnitFuture::with_polled(
+        entry,
+        raw,
+        timeout,
+        IOType::Connect,
+        false,
+        data.resources(Some(fd)),
+    )
+    .await
 }
 
 /// Writes data from multiple buffers to a file descriptor.
@@ -621,11 +640,11 @@ pub async fn connect_with_timeout(
 /// `writev(2)` or `pwritev(2)` system call.
 ///
 /// Returns a future that resolves to the number of bytes written, or an error.
-pub fn writev<'a>(
-    fd: &impl AsFd,
-    iovec: &'a [IoSlice<'_>],
+pub fn writev(
+    fd: &impl IoFd,
+    iovec: &[IoSlice<'_>],
     offset: Option<u64>,
-) -> ErrnoOrFuture<UsizeFuture<'a>> {
+) -> ErrnoOrFuture<WriteFuture> {
     writev_with_deadline(fd, iovec, offset, None)
 }
 
@@ -640,12 +659,12 @@ pub fn writev<'a>(
 /// early. This is by design — real I/O latency is not virtualized.
 ///
 /// Returns a future that resolves to the number of bytes written, or an error.
-pub fn writev_with_deadline<'a>(
-    fd: &impl AsFd,
-    iovec: &'a [IoSlice<'_>],
+pub fn writev_with_deadline(
+    fd: &impl IoFd,
+    iovec: &[IoSlice<'_>],
     offset: Option<u64>,
     deadline: Option<Instant>,
-) -> ErrnoOrFuture<UsizeFuture<'a>> {
+) -> ErrnoOrFuture<WriteFuture> {
     let timeout = match timeout_from_deadline(deadline) {
         Ok(timeout) => timeout,
         Err(errno) => return ErrnoOrFuture::Error { errno },
@@ -662,23 +681,41 @@ pub fn writev_with_deadline<'a>(
 /// complete within the timeout, it will fail with `Errno::TIME`.
 ///
 /// Returns a future that resolves to the number of bytes written, or an error.
-pub fn writev_with_timeout<'a>(
-    fd: &impl AsFd,
-    buffers: &'a [IoSlice<'_>],
+pub fn writev_with_timeout(
+    fd: &impl IoFd,
+    buffers: &[IoSlice<'_>],
     offset: Option<u64>,
     timeout: Option<Duration>,
-) -> UsizeFuture<'a> {
-    let fd = fd.as_fd().as_raw_fd();
-    // IoSlice is guaranteed ABI compatible with iovec
-    let iovec = buffers.as_ptr() as *const iovec;
-    UsizeFuture::new(
-        opcode::Writev::new(Fd(fd), iovec, buffers.len() as u32)
-            .offset(offset.unwrap_or(u64::MAX))
-            .build(),
+) -> WriteFuture {
+    let Ok(len) = vector_len(buffers.iter().map(|b| b.len())) else {
+        return BorrowedFuture::write(owned::OwnedFuture::error(
+            Buffer::new(0, false),
+            Errno::INVAL,
+        ));
+    };
+    let mut buf = Buffer::new(len, offset.is_some());
+    let mut dst = buf.as_bytes_mut();
+    for b in buffers {
+        dst[..b.len()].copy_from_slice(b);
+        dst = &mut dst[b.len()..];
+    }
+    BorrowedFuture::write(owned::write_at(
         fd,
+        buf,
+        offset.unwrap_or(u64::MAX),
+        false,
         timeout,
-        IOType::Write,
-    )
+    ))
+}
+
+fn vector_len(mut lengths: impl ExactSizeIterator<Item = usize>) -> Result<usize, Errno> {
+    if lengths.len() > libc::UIO_MAXIOV as usize {
+        return Err(Errno::INVAL);
+    }
+    lengths
+        .try_fold(0usize, usize::checked_add)
+        .filter(|len| *len <= u32::MAX as usize)
+        .ok_or(Errno::INVAL)
 }
 
 /// Writes data from a buffer to a file descriptor.
@@ -687,7 +724,7 @@ pub fn writev_with_timeout<'a>(
 /// The file position is advanced by the number of bytes written.
 ///
 /// Returns a future that resolves to the number of bytes written, or an error.
-pub fn write<'a>(fd: &impl AsFd, buf: &'a [u8]) -> ErrnoOrFuture<UsizeFuture<'a>> {
+pub fn write(fd: &impl IoFd, buf: &[u8]) -> ErrnoOrFuture<WriteFuture> {
     write_with_deadline(fd, buf, None)
 }
 
@@ -702,11 +739,11 @@ pub fn write<'a>(fd: &impl AsFd, buf: &'a [u8]) -> ErrnoOrFuture<UsizeFuture<'a>
 /// early. This is by design — real I/O latency is not virtualized.
 ///
 /// Returns a future that resolves to the number of bytes written, or an error.
-pub fn write_with_deadline<'a>(
-    fd: &impl AsFd,
-    buf: &'a [u8],
+pub fn write_with_deadline(
+    fd: &impl IoFd,
+    buf: &[u8],
     deadline: Option<Instant>,
-) -> ErrnoOrFuture<UsizeFuture<'a>> {
+) -> ErrnoOrFuture<WriteFuture> {
     let timeout = match timeout_from_deadline(deadline) {
         Ok(timeout) => timeout,
         Err(errno) => return ErrnoOrFuture::Error { errno },
@@ -723,20 +760,12 @@ pub fn write_with_deadline<'a>(
 /// complete within the timeout, it will fail with `Errno::TIME`.
 ///
 /// Returns a future that resolves to the number of bytes written, or an error.
-pub fn write_with_timeout<'a>(
-    fd: &impl AsFd,
-    buf: &'a [u8],
-    timeout: Option<Duration>,
-) -> UsizeFuture<'a> {
-    let fd = fd.as_fd().as_raw_fd();
-    UsizeFuture::new(
-        opcode::Write::new(Fd(fd), buf.as_ptr(), buf.len() as u32)
-            .offset(u64::MAX)
-            .build(),
+pub fn write_with_timeout(fd: &impl IoFd, buf: &[u8], timeout: Option<Duration>) -> WriteFuture {
+    BorrowedFuture::write(owned::write_with_timeout(
         fd,
+        Buffer::copy(buf, false),
         timeout,
-        IOType::Write,
-    )
+    ))
 }
 
 // TODO: When bumping the minor version, change send/recv/sendmsg/recvmsg to
@@ -749,21 +778,13 @@ pub fn write_with_timeout<'a>(
 /// This is equivalent to the `send(2)` system call.
 ///
 /// Returns a future that resolves to the number of bytes sent, or an error.
-pub fn send<'a>(
-    fd: &impl AsFd,
-    buf: &'a [u8],
+pub fn send(
+    fd: &impl IoFd,
+    buf: &[u8],
     flags: SendFlags,
     timeout: Option<Duration>,
-) -> UsizeFuture<'a> {
-    let fd = fd.as_fd().as_raw_fd();
-    UsizeFuture::new(
-        opcode::Send::new(Fd(fd), buf.as_ptr(), buf.len() as u32)
-            .flags(flags)
-            .build(),
-        fd,
-        timeout,
-        IOType::Send,
-    )
+) -> WriteFuture {
+    BorrowedFuture::write(owned::send(fd, Buffer::copy(buf, false), flags, timeout))
 }
 
 /// Receives data from a socket.
@@ -773,66 +794,14 @@ pub fn send<'a>(
 ///
 /// Returns a future that resolves to the number of bytes received, or an error.
 pub fn recv<'a>(
-    fd: &impl AsFd,
+    fd: &impl IoFd,
     buf: &'a mut [u8],
     flags: RecvFlags,
     timeout: Option<Duration>,
-) -> UsizeFuture<'a> {
-    let fd = fd.as_fd().as_raw_fd();
-    UsizeFuture::new(
-        opcode::Recv::new(Fd(fd), buf.as_mut_ptr(), buf.len() as u32)
-            .flags(flags)
-            .build(),
-        fd,
-        timeout,
-        IOType::Recv,
-    )
-}
-
-/// Receives a message from a socket.
-///
-/// Receives a message from the socket, optionally including ancillary data.
-/// This is equivalent to the `recvmsg(2)` system call.
-///
-/// Returns a future that resolves to the number of bytes received, or an error.
-pub fn recvmsg<'a>(
-    fd: &impl AsFd,
-    msghdr: &'a mut MsgHdr,
-    flags: RecvFlags,
-    timeout: Option<Duration>,
-) -> UsizeFuture<'a> {
-    let fd = fd.as_fd().as_raw_fd();
-    UsizeFuture::new(
-        // layouts between libc and iouring msghdr are identical
-        opcode::RecvMsg::new(Fd(fd), msghdr as *mut MsgHdr)
-            .flags(flags)
-            .build(),
-        fd,
-        timeout,
-        IOType::Recv,
-    )
-}
-
-/// Sends a message on a socket.
-///
-/// Sends a message on the socket, optionally including ancillary data.
-/// This is equivalent to the `sendmsg(2)` system call.
-///
-/// Returns a future that resolves to the number of bytes sent, or an error.
-pub fn sendmsg<'a>(
-    fd: &impl AsFd,
-    msghdr: &'a mut MsgHdr,
-    flags: SendFlags,
-    timeout: Option<Duration>,
-) -> UsizeFuture<'a> {
-    let fd = fd.as_fd().as_raw_fd();
-    UsizeFuture::new(
-        opcode::SendMsg::new(Fd(fd), msghdr as *mut MsgHdr)
-            .flags(flags)
-            .build(),
-        fd,
-        timeout,
-        IOType::Send,
+) -> BorrowedFuture<'a, 'static> {
+    BorrowedFuture::read(
+        owned::recv(fd, Buffer::copy(buf, false), flags, timeout),
+        buf,
     )
 }
 
@@ -847,23 +816,13 @@ pub fn sendmsg<'a>(
 /// enabled). Polled mode spins on completion rather than using interrupts.
 ///
 /// Returns the number of bytes written, or an error.
-pub fn pwrite_polled<'a>(
-    fd: impl AsFd,
-    buf: &'a [u8],
-    offset: u64,
-    polled: bool,
-) -> UsizeFuture<'a> {
-    let fd = fd.as_fd().as_raw_fd();
-    UsizeFuture::with_polled(
-        opcode::Write::new(Fd(fd), buf.as_ptr(), buf.len() as u32)
-            .offset(offset)
-            .build(),
-        fd,
-        None,
-        IOType::Write,
+pub fn pwrite_polled(fd: impl IoFd, buf: &[u8], offset: u64, polled: bool) -> WriteFuture {
+    BorrowedFuture::write(owned::pwrite_polled(
+        &fd,
+        Buffer::copy(buf, true),
+        offset,
         polled,
-        CompletionResources::None,
-    )
+    ))
 }
 
 /// Writes data from a buffer to a file descriptor at a specific offset.
@@ -875,7 +834,7 @@ pub fn pwrite_polled<'a>(
 /// Does not use polled I/O mode.
 ///
 /// Returns the number of bytes written, or an error.
-pub fn pwrite<'a>(fd: &impl AsFd, buf: &'a [u8], offset: u64) -> UsizeFuture<'a> {
+pub fn pwrite(fd: &impl IoFd, buf: &[u8], offset: u64) -> WriteFuture {
     pwrite_polled(fd, buf, offset, false)
 }
 
@@ -886,7 +845,11 @@ pub fn pwrite<'a>(fd: &impl AsFd, buf: &'a [u8], offset: u64) -> UsizeFuture<'a>
 /// `readv(2)` or `preadv(2)` system call.
 ///
 /// Returns a future that resolves to the number of bytes read, or an error.
-pub fn readv<'a>(fd: &impl AsFd, iovec: &'a [iovec], offset: Option<u64>) -> UsizeFuture<'a> {
+pub fn readv<'a, 'b>(
+    fd: &impl IoFd,
+    iovec: &'a mut [IoSliceMut<'b>],
+    offset: Option<u64>,
+) -> BorrowedFuture<'a, 'b> {
     readv_with_timeout(fd, iovec, offset, None)
 }
 
@@ -901,12 +864,12 @@ pub fn readv<'a>(fd: &impl AsFd, iovec: &'a [iovec], offset: Option<u64>) -> Usi
 /// early. This is by design — real I/O latency is not virtualized.
 ///
 /// Returns a future that resolves to the number of bytes read, or an error.
-pub fn readv_with_deadline<'a>(
-    fd: &impl AsFd,
-    iovec: &'a [iovec],
+pub fn readv_with_deadline<'a, 'b>(
+    fd: &impl IoFd,
+    iovec: &'a mut [IoSliceMut<'b>],
     offset: Option<u64>,
     deadline: Option<Instant>,
-) -> ErrnoOrFuture<UsizeFuture<'a>> {
+) -> ErrnoOrFuture<BorrowedFuture<'a, 'b>> {
     let timeout = match timeout_from_deadline(deadline) {
         Ok(timeout) => timeout,
         Err(errno) => return ErrnoOrFuture::Error { errno },
@@ -923,21 +886,21 @@ pub fn readv_with_deadline<'a>(
 /// complete within the timeout, it will fail with `Errno::TIME`.
 ///
 /// Returns a future that resolves to the number of bytes read, or an error.
-pub fn readv_with_timeout<'a>(
-    fd: &impl AsFd,
-    iovec: &'a [iovec],
+pub fn readv_with_timeout<'a, 'b>(
+    fd: &impl IoFd,
+    iovec: &'a mut [IoSliceMut<'b>],
     offset: Option<u64>,
     timeout: Option<Duration>,
-) -> UsizeFuture<'a> {
-    let fd = fd.as_fd().as_raw_fd();
-    UsizeFuture::new(
-        opcode::Readv::new(Fd(fd), iovec.as_ptr(), iovec.len() as u32)
-            .offset(offset.unwrap_or(u64::MAX))
-            .build(),
-        fd,
-        timeout,
-        IOType::Read,
-    )
+) -> BorrowedFuture<'a, 'b> {
+    let Ok(len) = vector_len(iovec.iter().map(|b| b.len())) else {
+        return BorrowedFuture::readv(
+            owned::OwnedFuture::error(Buffer::new(0, false), Errno::INVAL),
+            iovec,
+        );
+    };
+    let buf = Buffer::new(len, offset.is_some());
+    let inner = owned::read_at(fd, buf, offset.unwrap_or(u64::MAX), false, timeout);
+    BorrowedFuture::readv(inner, iovec)
 }
 
 /// Reads data from a file descriptor into a buffer.
@@ -946,7 +909,7 @@ pub fn readv_with_timeout<'a>(
 /// The file position is advanced by the number of bytes read.
 ///
 /// Returns a future that resolves to the number of bytes read, or an error.
-pub fn read<'a>(fd: &impl AsFd, buf: &'a mut [u8]) -> UsizeFuture<'a> {
+pub fn read<'a>(fd: &impl IoFd, buf: &'a mut [u8]) -> BorrowedFuture<'a, 'static> {
     read_with_timeout(fd, buf, None)
 }
 
@@ -962,10 +925,10 @@ pub fn read<'a>(fd: &impl AsFd, buf: &'a mut [u8]) -> UsizeFuture<'a> {
 ///
 /// Returns a future that resolves to the number of bytes read, or an error.
 pub fn read_with_deadline<'a>(
-    fd: &impl AsFd,
+    fd: &impl IoFd,
     buf: &'a mut [u8],
     deadline: Option<Instant>,
-) -> ErrnoOrFuture<UsizeFuture<'a>> {
+) -> ErrnoOrFuture<BorrowedFuture<'a, 'static>> {
     let timeout = match timeout_from_deadline(deadline) {
         Ok(timeout) => timeout,
         Err(errno) => return ErrnoOrFuture::Error { errno },
@@ -983,18 +946,13 @@ pub fn read_with_deadline<'a>(
 ///
 /// Returns a future that resolves to the number of bytes read, or an error.
 pub fn read_with_timeout<'a>(
-    fd: &impl AsFd,
+    fd: &impl IoFd,
     buf: &'a mut [u8],
     timeout: Option<Duration>,
-) -> UsizeFuture<'a> {
-    let fd = fd.as_fd().as_raw_fd();
-    UsizeFuture::new(
-        opcode::Read::new(Fd(fd), buf.as_mut_ptr(), buf.len() as u32)
-            .offset(u64::MAX)
-            .build(),
-        fd,
-        timeout,
-        IOType::Read,
+) -> BorrowedFuture<'a, 'static> {
+    BorrowedFuture::read(
+        owned::read_with_timeout(fd, Buffer::new(buf.len(), false), timeout),
+        buf,
     )
 }
 
@@ -1010,21 +968,14 @@ pub fn read_with_timeout<'a>(
 ///
 /// Returns the number of bytes read, or an error.
 pub fn pread_polled<'a>(
-    fd: impl AsFd,
+    fd: impl IoFd,
     buf: &'a mut [u8],
     offset: u64,
     polled: bool,
-) -> UsizeFuture<'a> {
-    let fd = fd.as_fd().as_raw_fd();
-    UsizeFuture::with_polled(
-        opcode::Read::new(Fd(fd), buf.as_mut_ptr(), buf.len() as u32)
-            .offset(offset)
-            .build(),
-        fd,
-        None,
-        IOType::Read,
-        polled,
-        CompletionResources::None,
+) -> BorrowedFuture<'a, 'static> {
+    BorrowedFuture::read(
+        owned::pread_polled(&fd, Buffer::new(buf.len(), true), offset, polled),
+        buf,
     )
 }
 
@@ -1035,7 +986,7 @@ pub fn pread_polled<'a>(
 /// not modify the file's current position.
 ///
 /// Returns a the number of bytes read, or an error.
-pub fn pread<'a>(fd: &impl AsFd, buf: &'a mut [u8], offset: u64) -> UsizeFuture<'a> {
+pub fn pread<'a>(fd: &impl IoFd, buf: &'a mut [u8], offset: u64) -> BorrowedFuture<'a, 'static> {
     pread_polled(fd, buf, offset, false)
 }
 
@@ -1070,42 +1021,48 @@ pub fn nop() -> UnitFuture<'static> {
     UnitFuture::new(opcode::Nop::new().build(), -1, None, IOType::Nop)
 }
 
-/// Support direct command passthrough to underlying devices behind io_uring.
-/// This is useful for fast NVMe command processing bypassing the Linux Block
-/// layer and leveraging specialized NVMe extensions. Some details on passthru
-/// can be found [here](https://lpc.events/event/11/contributions/989/attachments/747/1723/lpc-2021-building-a-fast-passthru.pdf)
+/// A command that owns its target device and any memory used by the driver.
 ///
-/// A few caveats:
-/// 1) The file descriptor should be a FD for the /dev/ngDn1 NVMe generic dev
-/// 2) The op value is a special value for NVMe passthru
+/// # Safety
+/// `prepare` must select the correct device and encode a single-shot command.
+/// All addresses must stay valid with the required access until the primary
+/// completion, even if the future is forgotten. The command stays in place
+/// and is not accessed again until then. The driver must not retain pointers
+/// after completion or produce extra CQEs.
 #[cfg(feature = "io_uring_cmd")]
-pub fn uring_cmd(fd: &impl AsFd, op: u32, cmd: [u8; 80]) -> UringCmdFuture<'_> {
-    let fd = fd.as_fd().as_raw_fd();
-    UringCmdFuture::new(
-        opcode::UringCmd80::new(Fd(fd), op).cmd(cmd).build(),
-        fd,
-        None,
-        IOType::NvmeCmd,
-    )
+pub unsafe trait UringCommand: 'static {
+    fn prepare(&mut self) -> Result<(SharedFd, u32, [u8; 80]), Errno>;
 }
 
-/// Support direct command passthrough to underlying devices behind io_uring, with polled mode.
-///
-/// Like [`uring_cmd`], but uses io_uring's polled mode for potentially lower latency
-/// on devices that support polling. Polled mode spins on completion rather than using interrupts.
-///
-/// See [`uring_cmd`] for more details on NVMe passthru commands.
 #[cfg(feature = "io_uring_cmd")]
-pub fn uring_cmd_polled(fd: &impl AsFd, op: u32, cmd: [u8; 80]) -> UringCmdFuture<'_> {
-    let fd = fd.as_fd().as_raw_fd();
-    UringCmdFuture::with_polled(
-        opcode::UringCmd80::new(Fd(fd), op).cmd(cmd).build(),
-        fd,
-        None,
-        IOType::NvmeCmd,
-        true,
-        CompletionResources::None,
-    )
+pub async fn uring_cmd<C: UringCommand>(command: C) -> (C, Result<[u64; 2], Errno>) {
+    device_command(command, false).await
+}
+
+#[cfg(feature = "io_uring_cmd")]
+pub async fn uring_cmd_polled<C: UringCommand>(command: C) -> (C, Result<[u64; 2], Errno>) {
+    device_command(command, true).await
+}
+
+#[cfg(feature = "io_uring_cmd")]
+async fn device_command<C: UringCommand>(command: C, polled: bool) -> (C, Result<[u64; 2], Errno>) {
+    let mut data = request::Slot::new(command);
+    let result = match data.prepare(C::prepare) {
+        Err(error) => Err(error),
+        Ok((fd, op, cmd)) => {
+            let raw = fd.as_raw_fd();
+            UringCmdFuture::with_polled(
+                opcode::UringCmd80::new(Fd(raw), op).cmd(cmd).build(),
+                raw,
+                None,
+                IOType::NvmeCmd,
+                polled,
+                data.resources(Some(Descriptor::Shared(fd))),
+            )
+            .await
+        }
+    };
+    (data.finish(), result)
 }
 
 /// yield_io will cause execution to stop and return to the main loop.
@@ -1269,15 +1226,15 @@ pub fn sleep(duration: Duration) -> SleepFuture<'static> {
         }
     }
 
-    let timespec = Box::new(Timespec::from(duration));
-    let entry = opcode::Timeout::new(timespec.as_ref()).build();
+    let mut timespec = request::Slot::new(Timespec::from(duration));
+    let entry = timespec.prepare(|time| opcode::Timeout::new(time).build());
     let fut = UnitFuture::with_polled(
         entry,
         -1,
         None,
         IOType::Timeout,
         false,
-        CompletionResources::Box(timespec),
+        timespec.resources(None),
     );
 
     #[cfg(feature = "virtual-clock")]
@@ -2380,13 +2337,13 @@ mod test {
     use futures::stream::FuturesUnordered;
     use futures::{FutureExt, StreamExt, select};
     use rustix::fs::{Mode, OFlags};
-    use rustix::io_uring::iovec;
     use rustix::net::{
         AddressFamily, RecvFlags, SendFlags, SocketAddrUnix, SocketType, bind, ipproto, listen,
         socket,
     };
     use std::collections::HashMap;
-    use std::ffi::c_void;
+    use std::io::IoSliceMut;
+
     use std::net::{SocketAddr, TcpListener};
     use std::num::ParseIntError;
     use std::time::{Duration, Instant};
@@ -2747,20 +2704,10 @@ mod test {
 
         let mut buf1 = [0u8; 2];
         let mut buf2 = [0u8; 4];
-        let iovecs = [
-            iovec {
-                iov_base: buf1.as_mut_ptr() as *mut c_void,
-                iov_len: buf1.len(),
-            },
-            iovec {
-                iov_base: buf2.as_mut_ptr() as *mut c_void,
-                iov_len: buf2.len(),
-            },
-        ];
-
+        let mut iovecs = [IoSliceMut::new(&mut buf1), IoSliceMut::new(&mut buf2)];
         let amount = operations::readv_with_deadline(
             &read,
-            &iovecs,
+            &mut iovecs,
             None,
             Some(Instant::now() + Duration::from_secs(5)),
         )

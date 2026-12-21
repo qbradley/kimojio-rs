@@ -4,9 +4,9 @@
 //! and write to a stream. It is useful for creating generic
 //! I/O code that is agnostic to the underlying transport.
 
-use std::{future::Future, io::IoSlice, time::Instant};
+use std::{future::Future, io::IoSlice, rc::Rc, time::Instant};
 
-use crate::{Errno, OwnedFd, operations, try_clone_owned_fd};
+use crate::{Errno, OwnedFd, operations, operations::SharedFd, try_clone_owned_fd};
 
 /// A trait for asynchronous reading from a stream.
 ///
@@ -77,44 +77,48 @@ pub trait SplittableStream {
 struct OwnedFdReadState {
     read_used: usize,
     read_available: usize,
-    read_buffer: [u8; 16384],
+    read_buffer: Option<Box<[u8; 16384]>>,
 }
 
 /// The read half of an `OwnedFdStream` after splitting.
 pub struct OwnedFdStreamRead {
-    fd: Option<OwnedFd>,
+    fd: Option<SharedFd>,
     read_state: OwnedFdReadState,
 }
 
 /// The write half of an `OwnedFdStream` after splitting.
 pub struct OwnedFdStreamWrite {
-    fd: Option<OwnedFd>,
+    fd: Option<SharedFd>,
 }
 
 /// A stream wrapper around an owned file descriptor.
 ///
 /// Provides buffered reading and direct writing with async support.
 pub struct OwnedFdStream {
-    fd: Option<OwnedFd>,
+    fd: Option<SharedFd>,
     read_state: OwnedFdReadState,
 }
 
 impl OwnedFdStream {
     pub fn new(fd: OwnedFd) -> Self {
-        let fd = Some(fd);
+        let fd = Some(Rc::new(fd));
         Self {
             fd,
             read_state: OwnedFdReadState {
                 read_used: 0,
                 read_available: 0,
-                read_buffer: [0; 16384],
+                read_buffer: None,
             },
         }
     }
 
     /// Receive a file descriptor from the stream.
     pub fn into_inner(self) -> Option<OwnedFd> {
-        self.fd
+        let fd = self.fd?;
+        match Rc::try_unwrap(fd) {
+            Ok(fd) => Some(fd),
+            Err(fd) => try_clone_owned_fd(&fd).ok(),
+        }
     }
 }
 
@@ -124,7 +128,7 @@ impl SplittableStream for OwnedFdStream {
 
     async fn split(self) -> Result<(OwnedFdStreamRead, OwnedFdStreamWrite), Errno> {
         let (read_fd, write_fd) = if let Some(fd) = self.fd {
-            (Some(try_clone_owned_fd(&fd)?), Some(fd))
+            (Some(Rc::new(try_clone_owned_fd(&fd)?)), Some(fd))
         } else {
             (None, None)
         };
@@ -139,15 +143,22 @@ impl SplittableStream for OwnedFdStream {
 }
 
 async fn try_read_impl(
-    fd: &mut Option<OwnedFd>,
+    fd: &mut Option<SharedFd>,
     buffer: &mut [u8],
     read_state: &mut OwnedFdReadState,
     deadline: Option<Instant>,
 ) -> Result<usize, Errno> {
     if let Some(fd) = fd {
         if read_state.read_available == 0 {
-            let amount =
-                operations::read_with_deadline(fd, &mut read_state.read_buffer, deadline).await?;
+            // A canceled read leaves its buffer with the ring until the CQE.
+            let storage = read_state
+                .read_buffer
+                .take()
+                .unwrap_or_else(|| Box::new([0; 16384]));
+            let (storage, result) =
+                operations::owned::read_with_deadline(fd, storage, deadline).await;
+            read_state.read_buffer = Some(storage);
+            let amount = result?;
             if amount == 0 {
                 return Ok(0);
             }
@@ -161,7 +172,8 @@ async fn try_read_impl(
         read_state.read_used += tocopy;
         read_state.read_available -= tocopy;
 
-        buffer[0..tocopy].copy_from_slice(&read_state.read_buffer[read_used..read_used + tocopy]);
+        let storage = read_state.read_buffer.as_ref().unwrap();
+        buffer[0..tocopy].copy_from_slice(&storage[read_used..read_used + tocopy]);
         Ok(tocopy)
     } else {
         Err(Errno::from_raw_os_error(crate::EPIPE))
@@ -169,7 +181,7 @@ async fn try_read_impl(
 }
 
 async fn read_impl(
-    fd: &mut Option<OwnedFd>,
+    fd: &mut Option<SharedFd>,
     mut buffer: &mut [u8],
     read_state: &mut OwnedFdReadState,
     deadline: Option<Instant>,
@@ -221,7 +233,7 @@ impl AsyncStreamRead for OwnedFdStream {
 }
 
 async fn write_impl(
-    fd: &mut Option<OwnedFd>,
+    fd: &mut Option<SharedFd>,
     mut buffer: &[u8],
     deadline: Option<Instant>,
 ) -> Result<(), Errno> {
@@ -240,7 +252,7 @@ async fn write_impl(
 }
 
 async fn writev_impl(
-    fd: &mut Option<OwnedFd>,
+    fd: &mut Option<SharedFd>,
     mut buffers: &mut [IoSlice<'_>],
     deadline: Option<Instant>,
 ) -> Result<(), Errno> {
@@ -259,7 +271,7 @@ async fn writev_impl(
     }
 }
 
-async fn shutdown_impl(fd: &mut Option<OwnedFd>) -> Result<(), Errno> {
+async fn shutdown_impl(fd: &mut Option<SharedFd>) -> Result<(), Errno> {
     if let Some(fd) = fd {
         operations::shutdown(fd, libc::SHUT_RDWR).await?;
         Ok(())
@@ -268,9 +280,11 @@ async fn shutdown_impl(fd: &mut Option<OwnedFd>) -> Result<(), Errno> {
     }
 }
 
-async fn close_impl(fd: &mut Option<OwnedFd>) -> Result<(), Errno> {
+async fn close_impl(fd: &mut Option<SharedFd>) -> Result<(), Errno> {
     if let Some(fd) = fd.take() {
-        operations::close(fd).await?;
+        if let Ok(fd) = Rc::try_unwrap(fd) {
+            operations::close(fd).await?;
+        }
         Ok(())
     } else {
         Err(Errno::from_raw_os_error(crate::EPIPE))

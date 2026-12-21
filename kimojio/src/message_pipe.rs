@@ -1,14 +1,12 @@
 // Copyright (c) Microsoft Corporation.
 // Licensed under the MIT License.
 use crate::{
-    CompletionResources, Errno, OwnedFd,
-    io_type::IOType,
-    operations,
+    Errno, OwnedFd, operations,
     pointer_buffer::{IdPointerMsg, pointer_from_buffer_ref},
     pointer_from_buffer, pointer_to_buffer,
 };
 use futures::future::FusedFuture;
-use std::{cell::RefCell, future::Future, marker::PhantomData, rc::Rc, time::Duration};
+use std::{future::Future, marker::PhantomData, time::Duration};
 
 const POINTER_SIZE: usize = std::mem::size_of::<*const ()>();
 
@@ -107,28 +105,8 @@ impl<T: Send, R: Send> MessagePipe<T, R> {
     /// Receive a message on the pipe with an optional timeout.
     /// This must be called from a uringruntime thread.
     pub fn recv_message_with_timeout(&self, timeout: Option<Duration>) -> RecvMessageFuture<'_, R> {
-        use std::os::fd::AsRawFd;
-        let buffer = Rc::new(RefCell::new([0u8; POINTER_SIZE]));
-        let fd = self.pipe.as_raw_fd();
-        let entry = rustix_uring::opcode::Read::new(
-            rustix_uring::types::Fd(fd),
-            buffer.borrow_mut().as_mut_ptr(),
-            POINTER_SIZE as u32,
-        )
-        .offset(u64::MAX)
-        .build();
-        let fut = crate::ring_future::UsizeFuture::with_polled(
-            entry,
-            fd,
-            timeout,
-            IOType::Read,
-            false,
-            CompletionResources::Rc(buffer.clone()),
-        );
-
         RecvMessageFuture {
-            fut,
-            buffer,
+            fut: operations::owned::read_with_timeout(&self.pipe, [0; POINTER_SIZE], timeout),
             _marker: PhantomData,
         }
     }
@@ -206,28 +184,8 @@ impl<R: Send> MessagePipeReceiver<R> {
     /// Receive a message on the pipe with an optional timeout.
     /// This must be called from a uringruntime thread.
     pub fn recv_message_with_timeout(&self, timeout: Option<Duration>) -> RecvMessageFuture<'_, R> {
-        use std::os::fd::AsRawFd;
-        let buffer = Rc::new(RefCell::new([0u8; POINTER_SIZE]));
-        let fd = self.pipe.as_raw_fd();
-        let entry = rustix_uring::opcode::Read::new(
-            rustix_uring::types::Fd(fd),
-            buffer.borrow_mut().as_mut_ptr(),
-            POINTER_SIZE as u32,
-        )
-        .offset(u64::MAX)
-        .build();
-        let fut = crate::ring_future::UsizeFuture::with_polled(
-            entry,
-            fd,
-            timeout,
-            IOType::Read,
-            false,
-            CompletionResources::Rc(buffer.clone()),
-        );
-
         RecvMessageFuture {
-            fut,
-            buffer,
+            fut: operations::owned::read_with_timeout(&self.pipe, [0; POINTER_SIZE], timeout),
             _marker: PhantomData,
         }
     }
@@ -327,9 +285,8 @@ impl<T: Send> Clone for MessagePipeSender<T> {
 pin_project_lite::pin_project! {
     pub struct RecvMessageFuture<'a, T> {
         #[pin]
-        fut: crate::ring_future::UsizeFuture<'a>,
-        buffer: Rc<RefCell<[u8; POINTER_SIZE]>>,
-        _marker: PhantomData<T>,
+        fut: operations::owned::OwnedFuture<[u8; POINTER_SIZE]>,
+        _marker: PhantomData<(&'a (), T)>,
     }
 }
 
@@ -344,16 +301,16 @@ impl<'a, T> Future for RecvMessageFuture<'a, T> {
 
         let this = self.project();
         match this.fut.poll(cx) {
-            Poll::Ready(Ok(0)) => Poll::Ready(Err(Errno::PIPE)),
-            Poll::Ready(Ok(POINTER_SIZE)) => {
+            Poll::Ready((_, Ok(0))) => Poll::Ready(Err(Errno::PIPE)),
+            Poll::Ready((buffer, Ok(POINTER_SIZE))) => {
                 let result = unsafe {
                     // SAFETY: The read bytes are the only copy of the pointer
-                    pointer_from_buffer_ref(&this.buffer.borrow())
+                    pointer_from_buffer_ref(&buffer)
                 };
                 Poll::Ready(Ok(result))
             }
-            Poll::Ready(Ok(amount)) => panic!("amount should be POINTER_SIZE, not {amount}"),
-            Poll::Ready(Err(e)) => Poll::Ready(Err(e)),
+            Poll::Ready((_, Ok(amount))) => panic!("amount should be POINTER_SIZE, not {amount}"),
+            Poll::Ready((_, Err(e))) => Poll::Ready(Err(e)),
             Poll::Pending => Poll::Pending,
         }
     }

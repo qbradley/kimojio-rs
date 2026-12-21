@@ -53,6 +53,32 @@ async fn main() -> Result<(), Errno> {
 }
 ```
 
+## I/O ownership
+
+`operations::write` copies its input. `operations::read` copies bytes back
+only when you poll the future to completion. Dropping a pending future requests
+cancellation. It does not undo bytes the kernel already read or wrote.
+
+Use `operations::owned` to transfer buffers without copying their contents.
+The future returns the buffers on success and error. Use `SharedFd` for
+repeated operations. It shares an `OwnedFd` on the runtime thread instead
+of duplicating the descriptor for each request.
+
+```rust
+use kimojio::{Errno, operations::{SharedFd, owned}};
+
+async fn send_record(fd: &SharedFd, body: Vec<u8>) -> (Vec<u8>, Result<usize, Errno>) {
+    let header = (body.len() as u64).to_le_bytes();
+    let ((_, body), result) = owned::writev(fd, (header, body), None).await;
+    (body, result)
+}
+```
+
+`writev` can return a short count. Retry only the unsent bytes. Use
+`owned::Vectored` to reuse descriptor storage across large batches. Request
+slots and staging buffers are pooled per thread. The first use of a buffer
+type or an increase in concurrency can allocate.
+
 ## Contributing
 
 Please see [CONTRIBUTING.md](CONTRIBUTING.md) for more information on how to contribute to this project.
@@ -66,7 +92,7 @@ if the result holds the last sender on a channel, the receiver can observe
 the channel closing before the runtime blocks for I/O.
 
 When an `io_scope` finishes or is dropped, it cancels its outstanding I/O
-and waits for completion before releasing borrowed buffers. The scope tracks
+and waits for completion. The scope tracks
 its own operations, so cleanup also works when no task is running. For
 example, an idle callback can drop a task result that owns a pending scope.
 

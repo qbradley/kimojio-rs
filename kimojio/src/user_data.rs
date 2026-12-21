@@ -8,15 +8,16 @@ use rustix::io_uring::io_uring_user_data;
 use crate::Completion;
 
 // Odd tokens cannot collide with an aligned Completion pointer or zero.
-const _: () = assert!(align_of::<Completion>() >= 2);
+const _: () = assert!(align_of::<Completion>() >= 4);
 const INCOMING_MESSAGE: u64 = 1;
 const EVENT_FD: u64 = 3;
 const OUTGOING_MESSAGE: u64 = 5;
 
 /// A submitted I/O operation transfers one strong reference to its CQE.
-/// Notifications, linked timeouts and cancellation requests transfer none.
+/// A linked timeout holds its own reference to the timespec's owner.
 pub(crate) enum UserData {
     Completion(Rc<Completion>),
+    Linked(Rc<Completion>),
     TimeoutOrCancel,
     IncomingMessage,
     EventFd,
@@ -28,6 +29,10 @@ impl UserData {
         match self {
             Self::Completion(completion) => {
                 io_uring_user_data::from_ptr(Rc::into_raw(completion).cast_mut().cast())
+            }
+            Self::Linked(completion) => {
+                let ptr = Rc::into_raw(completion).map_addr(|addr| addr | 2);
+                io_uring_user_data::from_ptr(ptr.cast_mut().cast())
             }
             Self::TimeoutOrCancel => io_uring_user_data::zeroed(),
             Self::IncomingMessage => io_uring_user_data::from_u64(INCOMING_MESSAGE),
@@ -50,6 +55,11 @@ impl UserData {
             INCOMING_MESSAGE => Self::IncomingMessage,
             EVENT_FD => Self::EventFd,
             OUTGOING_MESSAGE => Self::OutgoingMessage,
+            bits if bits > 2 && bits % align_of::<Completion>() as u64 == 2 => {
+                let ptr = data.ptr().cast::<Completion>().map_addr(|addr| addr & !2);
+                // SAFETY: Remove the timeout tag from the reference transferred by encode.
+                Self::Linked(unsafe { Rc::from_raw(ptr) })
+            }
             bits if bits.is_multiple_of(align_of::<Completion>() as u64) => {
                 let ptr = data.ptr().cast::<Completion>();
                 assert!(!ptr.is_null(), "invalid CQE user_data");

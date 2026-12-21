@@ -56,10 +56,18 @@ pub trait MakeResult<T: Unpin>: Unpin {
 
 pub struct RingFuture<'a, T: Unpin, C: MakeResult<T>> {
     handle: Option<Rc<Completion>>,
+    error: Option<Errno>,
     _marker: std::marker::PhantomData<(&'a (), T, C)>,
 }
 
 impl<'a, T: Unpin, C: MakeResult<T>> RingFuture<'a, T, C> {
+    pub(crate) fn failed(error: Errno) -> Self {
+        Self {
+            handle: None,
+            error: Some(error),
+            _marker: std::marker::PhantomData,
+        }
+    }
     pub(crate) fn new<Entry: Into<SQE>>(
         entry: Entry,
         fd: i32,
@@ -122,6 +130,7 @@ impl<'a, T: Unpin, C: MakeResult<T>> RingFuture<'a, T, C> {
 
         Self {
             handle: Some(handle),
+            error: None,
             _marker: std::marker::PhantomData,
         }
     }
@@ -147,9 +156,12 @@ impl<'a, T: Unpin, C: MakeResult<T>> IsIoPoll for RingFuture<'a, T, C> {
 impl<'a, T: Unpin, C: MakeResult<T>> Future for RingFuture<'a, T, C> {
     type Output = Result<T, Errno>;
 
-    fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
+    fn poll(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
+        if self.handle.is_none() {
+            return Poll::Ready(Err(self.error.take().expect("polled after completion")));
+        }
         #[cfg(feature = "fault_injection")]
-        {
+        if self.error.is_none() {
             let mut task_state = TaskState::get();
             if let Some((count, fault)) = &mut task_state.fault {
                 if *count > 0 {
@@ -157,12 +169,14 @@ impl<'a, T: Unpin, C: MakeResult<T>> Future for RingFuture<'a, T, C> {
                 } else {
                     let fault = *fault;
                     task_state.fault = None;
-                    return Poll::Ready(Err(fault));
+                    self.error = Some(fault);
+                    self.handle.as_ref().unwrap().cancel(&mut task_state);
                 }
             }
         }
 
-        let handle_ref = &mut self.get_mut().handle;
+        let this = self.get_mut();
+        let handle_ref = &mut this.handle;
         let completion = handle_ref
             .as_ref()
             .expect("It is illegal to poll a completed future");
@@ -211,12 +225,15 @@ impl<'a, T: Unpin, C: MakeResult<T>> Future for RingFuture<'a, T, C> {
                         .user_data(UserData::Completion(completion.clone()).encode())
                         .flags(flags)
                         .into(),
-                    // We provide a pointer to the timespec in the Completion,
-                    // because this always live longer than the pending I/O.
+                    // The timeout CQE can arrive after the primary CQE.
                     #[allow(clippy::useless_conversion)]
                     opcode::LinkTimeout::new(&completion.timespec)
                         .build()
-                        .user_data(UserData::TimeoutOrCancel.encode())
+                        .user_data(if *timespec {
+                            UserData::Linked(completion.clone()).encode()
+                        } else {
+                            UserData::TimeoutOrCancel.encode()
+                        })
                         // This conversion is for Entry128 when nvme_passthrue is enabled.
                         .into(),
                 ];
@@ -234,6 +251,7 @@ impl<'a, T: Unpin, C: MakeResult<T>> Future for RingFuture<'a, T, C> {
                     activity_id,
                     tag,
                     canceled: false,
+                    abandoned: false,
                 };
                 Poll::Pending
             }
@@ -269,7 +287,10 @@ impl<'a, T: Unpin, C: MakeResult<T>> Future for RingFuture<'a, T, C> {
                     }
                 };
                 *state = CompletionState::Terminated;
-                Poll::Ready(result)
+                Poll::Ready(match this.error.take() {
+                    Some(fault) => Err(fault),
+                    None => result,
+                })
             }
             CompletionState::Terminated => {
                 panic!("RingFuture polled after already returning a result.")
@@ -278,6 +299,9 @@ impl<'a, T: Unpin, C: MakeResult<T>> Future for RingFuture<'a, T, C> {
 
         if matches!(result, Poll::Ready(_)) {
             let completion = handle_ref.take().unwrap();
+            if let Some(request) = completion.take_request() {
+                task_state = task_state.with_borrow_released(|| request.release()).0;
+            }
             task_state.return_completion(completion);
         }
         drop(task_state);
@@ -289,50 +313,20 @@ impl<'a, T: Unpin, C: MakeResult<T>> Future for RingFuture<'a, T, C> {
 impl<'a, T: Unpin, C: MakeResult<T>> Drop for RingFuture<'a, T, C> {
     fn drop(&mut self) {
         if let Some(completion) = &self.handle {
-            // We got a pending_pool_handle. That means we are being dropped and the I/O
-            // has not completed yet. Since no-one will see the result of the I/O, cancel
-            // it immediately.
             let mut task_state = TaskState::get();
             completion.cancel(&mut task_state);
 
-            // Owned buffers can outlive the future through Rc<Completion>.
-            // Descriptor ownership still requires the actual completion result.
-
-            // However, if CompletionResources is None, then this request might have borrowed
-            // resources, and we need to block until the I/O is complete.  Otherwise the kernel
-            // might try and read and write to the memory for this request and after this drop
-            // there is no guarantee it is still valid. We need to wait for the I/O to complete
-            // before we return from the drop call.
-
-            // TODO: when AsyncDrop lands in stable, we should see if we can make use of that to
-            // improve this code to allow other tasks to continue while waiting for the cancelation.
-            fn pending_io_with_borrowed_resources<T>(
-                state: &MutInPlaceCell<CompletionState>,
-                owned_resources: &CompletionResources,
-            ) -> bool {
-                state.use_mut(|state| {
-                    match state {
-                        // The I/O has been submitted to the kernel but is not yet complete, not safe
-                        // unless we own the resources and thus control their lifetime
-                        CompletionState::Submitted { .. } => {
-                            std::mem::needs_drop::<T>() || matches!(
-                                owned_resources,
-                                CompletionResources::None | CompletionResources::CloseFd(_)
-                            )
-                        },
-                        // in Idle, we didn't submit the I/O yet so we are safe
-                        CompletionState::Idle { .. } |
-                        // Completed and Terminated, the I/O is complete so we are safe
-                        CompletionState::Completed { .. } |
-                        CompletionState::Terminated => false,
-                    }
-                })
-            }
-
-            if pending_io_with_borrowed_resources::<T>(
-                &completion.state,
-                &completion.owned_resources,
-            ) {
+            // Only descriptor-producing operations and close need the result
+            // before returning. The CQE releases all other requests.
+            let pending = || {
+                completion
+                    .state
+                    .use_mut(|state| matches!(state, CompletionState::Submitted { .. }))
+            };
+            if pending()
+                && (std::mem::needs_drop::<T>()
+                    || matches!(completion.owned_resources, CompletionResources::CloseFd(_)))
+            {
                 if let Some(current_task) = &task_state.current_task {
                     task_state.write_event(
                         current_task.task_index,
@@ -342,10 +336,7 @@ impl<'a, T: Unpin, C: MakeResult<T>> Drop for RingFuture<'a, T, C> {
                     );
                 }
 
-                while pending_io_with_borrowed_resources::<T>(
-                    &completion.state,
-                    &completion.owned_resources,
-                ) {
+                while pending() {
                     let iopoll = completion.iopoll;
                     task_state = submit_and_complete_io(task_state, false, iopoll);
                 }
@@ -364,11 +355,20 @@ impl<'a, T: Unpin, C: MakeResult<T>> Drop for RingFuture<'a, T, C> {
                     let result = result.map(|value| C::make_success(value, big_cqe));
                     *state = CompletionState::Terminated;
                     Some(result)
+                } else if let CompletionState::Submitted { abandoned, .. } = state {
+                    *abandoned = true;
+                    task_state.abandoned_requests += 1;
+                    None
                 } else {
                     None
                 }
             });
             drop(task_state);
+            if abandoned.is_some()
+                && let Some(request) = completion.take_request()
+            {
+                request.release();
+            }
             drop(abandoned);
         }
     }
@@ -376,6 +376,9 @@ impl<'a, T: Unpin, C: MakeResult<T>> Drop for RingFuture<'a, T, C> {
 
 impl<'a, T: Unpin, C: MakeResult<T>> futures::future::FusedFuture for RingFuture<'a, T, C> {
     fn is_terminated(&self) -> bool {
+        if self.error.is_some() {
+            return false;
+        }
         if let Some(completion) = self.handle.as_ref() {
             completion
                 .state
@@ -504,7 +507,7 @@ mod test {
             let mut buf = [0; 1];
             let mut io = operations::read(&fd, &mut buf);
             let pending = futures::poll!(&mut io).is_pending();
-            let _ = started.send((pending, io.handle.clone()));
+            let _ = started.send((pending, io.inner.io.handle.clone()));
             if pending {
                 io.await.unwrap();
             }
@@ -514,6 +517,12 @@ mod test {
         let (pending, completion) = setup.await.unwrap();
         assert!(pending);
         let completion = completion.unwrap();
+        while completion
+            .state
+            .use_mut(|state| matches!(state, CompletionState::Submitted { canceled: true, .. }))
+        {
+            operations::nop().await.unwrap();
+        }
         completion.state.use_mut(|state| {
             assert!(matches!(state, CompletionState::Terminated));
         });
@@ -529,7 +538,7 @@ mod test {
                 let mut buf = [0; 1];
                 let mut io = operations::read(&fd, &mut buf);
                 assert!(futures::poll!(&mut io).is_pending());
-                assert!(started.send(io.handle.clone().unwrap()).is_ok());
+                assert!(started.send(io.inner.io.handle.clone().unwrap()).is_ok());
                 io.await
             };
             let task = operations::spawn_task(futures::future::select(
@@ -640,20 +649,10 @@ mod test {
 
     #[crate::test]
     async fn dropped_descriptor_future_drains_owned_resources() {
-        let path = Box::new(std::ffi::CString::new("/dev/null").unwrap());
-        let entry = rustix_uring::opcode::OpenAt::new(
-            rustix_uring::types::Fd(libc::AT_FDCWD),
-            path.as_ptr(),
-        )
-        .flags(rustix::fs::OFlags::RDONLY)
-        .build();
-        let mut open = Box::pin(super::OwnedFdFuture::with_polled(
-            entry,
-            -1,
-            None,
-            crate::io_type::IOType::Open,
-            false,
-            crate::CompletionResources::Box(path),
+        let mut open = Box::pin(operations::open(
+            c"/dev/null",
+            rustix::fs::OFlags::RDONLY,
+            rustix::fs::Mode::empty(),
         ));
         let completion = open.handle.as_ref().unwrap().clone();
         assert!(futures::poll!(open.as_mut()).is_pending());

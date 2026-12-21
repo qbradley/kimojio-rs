@@ -561,6 +561,7 @@ pub struct TaskState {
     pub(crate) remote_events: Option<Rc<crate::remote_event::RemoteEvents>>,
 
     pub(crate) completion_pool: VecDeque<Rc<Completion>>,
+    pub(crate) abandoned_requests: usize,
 
     // All tasks
     pub tasks: HandleTable<Rc<Task>>,
@@ -615,6 +616,7 @@ impl TaskState {
             ready_task_list_cpu: VecDeque::new(),
             remote_events: None,
             completion_pool: VecDeque::new(),
+            abandoned_requests: 0,
             tasks: HandleTable::new(),
             spare_wakes: Vec::new(),
             completed_tasks: VecDeque::new(),

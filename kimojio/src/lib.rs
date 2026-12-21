@@ -117,6 +117,7 @@ enum CompletionState {
         activity_id: Uuid,
         tag: u32,
         canceled: bool,
+        abandoned: bool,
     },
     /// The I/O is completed
     Completed {
@@ -137,17 +138,27 @@ pub(crate) struct Completion {
     iopoll: bool,
 }
 
-#[allow(dead_code)]
 enum CompletionResources {
     None,
+    Request(std::cell::Cell<Option<operations::Request>>),
+    Descriptor(std::cell::Cell<Option<operations::Descriptor>>),
     CloseFd(std::cell::Cell<Option<OwnedFd>>),
-    Timespec(rustix_uring::types::Timespec),
-    Box(Box<dyn std::any::Any>),
-    Rc(Rc<dyn std::any::Any>),
-    InlineBuffer([u8; 8]),
 }
 
 impl Completion {
+    /// Take the kernel's lease exactly once, either on the primary CQE or
+    /// when cancellation prevents submission. Drop payloads outside TaskState.
+    fn take_request(&self) -> Option<operations::Request> {
+        match &self.owned_resources {
+            CompletionResources::Request(request) => request.take(),
+            CompletionResources::Descriptor(fd) => {
+                fd.take();
+                None
+            }
+            CompletionResources::None | CompletionResources::CloseFd(_) => None,
+        }
+    }
+
     fn finish_close(&self, result: Result<u32, Errno>) {
         if let CompletionResources::CloseFd(fd) = &self.owned_resources
             && let Some(fd) = fd.take()

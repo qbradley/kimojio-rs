@@ -17,6 +17,7 @@ use anyhow::{Context, Result, bail};
 use clap::{Parser, ValueEnum};
 use futures::StreamExt;
 use futures::stream::FuturesUnordered;
+use kimojio::operations::owned::{self, IoBuf};
 use kimojio::operations::{self, OFlags, io_scope, io_scope_drain_futures};
 use rustix::fs::Mode;
 use std::path::PathBuf;
@@ -114,47 +115,15 @@ struct Args {
 struct IoBuffer {
     /// The actual buffer holding the data.
     /// Always allocated with 512-byte alignment to support O_DIRECT.
-    data: Box<[u8]>,
+    data: operations::Mapping,
     /// The block index this buffer is processing (used to calculate file offset)
     block_index: u64,
 }
 
-/// Allocates aligned memory for I/O operations.
-///
-/// We always allocate aligned memory (512-byte alignment) so that
-/// buffers work with O_DIRECT mode. This simplifies the code by
-/// avoiding conditional allocation paths.
-///
-/// O_DIRECT requires that:
-/// 1. The buffer address is aligned (typically to 512 bytes or the filesystem block size)
-/// 2. The I/O size is a multiple of the alignment
-/// 3. The file offset is a multiple of the alignment
-fn allocate_aligned_buffer(size: usize, alignment: usize) -> Box<[u8]> {
-    // Use the Layout API to allocate memory with specific alignment
-    let layout = std::alloc::Layout::from_size_align(size, alignment)
-        .expect("Invalid layout for aligned buffer");
-
-    // SAFETY: We're allocating memory with a valid layout and will properly
-    // initialize it before use. The memory is managed by Box.
-    unsafe {
-        let ptr = std::alloc::alloc_zeroed(layout);
-        if ptr.is_null() {
-            std::alloc::handle_alloc_error(layout);
-        }
-        // Create a slice from the raw pointer and wrap it in a Box
-        Box::from_raw(std::ptr::slice_from_raw_parts_mut(ptr, size))
-    }
-}
-
-/// Creates an IoBuffer with aligned memory.
-/// Always uses 512-byte alignment to support O_DIRECT mode.
+/// A page-aligned mapping keeps its address across reads and writes.
 fn create_buffer(block_size: usize) -> IoBuffer {
-    // 512-byte alignment is the minimum for O_DIRECT on most filesystems.
-    // We always use aligned buffers to simplify the code and ensure
-    // compatibility with O_DIRECT regardless of the polled mode setting.
-    const DIRECT_IO_ALIGNMENT: usize = 512;
     IoBuffer {
-        data: allocate_aligned_buffer(block_size, DIRECT_IO_ALIGNMENT),
+        data: operations::Mapping::new(block_size).expect("allocate aligned buffer"),
         block_index: 0,
     }
 }
@@ -165,9 +134,6 @@ fn create_buffer(block_size: usize) -> IoBuffer {
 ///
 /// 1. **io_scope**: Wraps the entire I/O operation to ensure that if any error
 ///    occurs, all pending I/O is cancelled and completed before returning.
-///    This prevents performance issues by ensuring that canceled I/O do not
-///    block the event loop when the scope is exited, which happens by default
-///    when a kimojio I/O futures is dropped.
 ///
 /// 2. **FuturesUnordered**: Unlike FuturesOrdered, this collection allows
 ///    futures to complete in any order. This is more efficient for I/O because
@@ -282,13 +248,10 @@ async fn copy_file(
 
                     // Step 1: Read the block from the source file
                     // pread_polled reads at a specific offset without changing file position
-                    let bytes_read = operations::pread_polled(
-                        src_fd_clone.as_ref(),
-                        &mut buffer.data,
-                        offset,
-                        poll_reads,
-                    )
-                    .await?;
+                    let (data, result) =
+                        owned::pread_polled(&src_fd_clone, buffer.data, offset, poll_reads).await;
+                    buffer.data = data;
+                    let bytes_read = result?;
 
                     // Check for EOF - if we read 0 bytes, there's nothing to write
                     if bytes_read == 0 {
@@ -300,13 +263,17 @@ async fn copy_file(
 
                     // Step 2: Write the block to the destination file
                     // We only write the bytes that were actually read (important for last block)
-                    operations::pwrite_polled(
-                        dst_fd_clone.as_ref(),
-                        &buffer.data[..bytes_read],
+                    let (data, result) = owned::pwrite_polled(
+                        &dst_fd_clone,
+                        buffer.data.slice(0..bytes_read),
                         offset,
                         poll_writes,
                     )
-                    .await?;
+                    .await;
+                    buffer.data = data.into_inner();
+                    if result? != bytes_read {
+                        return Err(rustix::io::Errno::IO);
+                    }
 
                     // Return the result with the buffer for reuse
                     Ok(CopyResult {
@@ -473,7 +440,7 @@ async fn run_copy(args: Args) -> Result<()> {
     // Ensure all data is flushed to disk.
     // For O_DIRECT, data goes directly to the device, but metadata (file size, etc.)
     // may still be cached. fsync ensures everything is persisted.
-    operations::fsync(dst_fd.as_ref())
+    operations::fsync(&dst_fd)
         .await
         .map_err(|e| anyhow::anyhow!("Failed to sync destination file: {}", e))?;
 

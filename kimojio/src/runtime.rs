@@ -135,6 +135,11 @@ fn process_completions(
                 completions += 1;
                 continue;
             }
+            UserData::Linked(completion) => {
+                task_state.return_completion(completion);
+                completions += 1;
+                continue;
+            }
             UserData::TimeoutOrCancel => {
                 completions += 1;
                 continue;
@@ -154,6 +159,7 @@ fn process_completions(
             }
             CompletionState::Submitted {
                 canceled,
+                abandoned,
                 activity_id,
                 tag,
                 ..
@@ -174,10 +180,15 @@ fn process_completions(
                     },
                 );
 
-                let completed = CompletionState::Completed {
-                    result,
-                    #[cfg(feature = "io_uring_cmd")]
-                    big_cqe: *cqe.big_cqe(),
+                let completed = if *abandoned {
+                    task_state_mut.abandoned_requests -= 1;
+                    CompletionState::Terminated
+                } else {
+                    CompletionState::Completed {
+                        result,
+                        #[cfg(feature = "io_uring_cmd")]
+                        big_cqe: *cqe.big_cqe(),
+                    }
                 };
                 // Move the waker out without invoking its clone or drop callbacks.
                 let CompletionState::Submitted { waker, .. } = std::mem::replace(state, completed)
@@ -191,6 +202,10 @@ fn process_completions(
             }
         });
 
+        if let Some(request) = pool_handle.take_request() {
+            // The last owner of an abandoned buffer can run user code.
+            task_state = task_state.with_borrow_released(|| request.release()).0;
+        }
         task_state.return_completion(pool_handle);
 
         task_state = waker.wake(task_state);
@@ -575,6 +590,10 @@ impl Runtime {
                 continue;
             }
             if task_state.tasks.is_empty() {
+                if task_state.abandoned_requests != 0 {
+                    task_state = submit_and_complete_io_all(task_state, true);
+                    continue;
+                }
                 break;
             }
             let tasks = std::mem::take(&mut task_state.tasks);

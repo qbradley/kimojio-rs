@@ -51,11 +51,8 @@ pub fn pipe() -> Result<(OwnedFd, OwnedFd), Errno> {
 
 #[cfg(test)]
 mod test {
-    use std::{ffi::c_void, io::IoSlice};
-
-    use rustix::io_uring::iovec;
-
     use crate::{operations, pipe::pipe};
+    use std::io::{IoSlice, IoSliceMut};
 
     #[crate::test]
     async fn pipe_test() {
@@ -67,28 +64,13 @@ mod test {
         operations::writev(&write, &output[..], None).await.unwrap();
         let mut buf1 = [0u8; 3];
         let mut buf2 = [0u8; 7];
-        let ptr1 = buf1.as_mut_ptr();
-        let ptr2 = buf2.as_mut_ptr();
-        let iovec1 = iovec {
-            iov_base: ptr1 as *mut c_void,
-            iov_len: buf1.len(),
-        };
-        let iovec2 = iovec {
-            iov_base: ptr2 as *mut c_void,
-            iov_len: buf2.len(),
-        };
-        let mut input = &mut [iovec1, iovec2][..];
+        let mut input = &mut [IoSliceMut::new(&mut buf1), IoSliceMut::new(&mut buf2)][..];
         while !input.is_empty() {
-            let mut amount = operations::readv(&read, input, None).await.unwrap();
-            while amount > 0 {
-                if amount >= input[0].iov_len {
-                    amount -= input[0].iov_len;
-                    input = &mut input[1..];
-                } else {
-                    input[0].iov_base = unsafe { input[0].iov_base.add(amount) };
-                    input[0].iov_len -= amount;
-                }
-            }
+            let amount = operations::readv(&read, input, None).await.unwrap();
+            assert_ne!(amount, 0);
+            IoSliceMut::advance_slices(&mut input, amount);
         }
+        assert_eq!(&buf1, b"hel");
+        assert_eq!(&buf2, b"loworld");
     }
 }
