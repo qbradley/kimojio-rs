@@ -27,10 +27,12 @@ jobs:
         components: miri, rust-src
     # Miri cannot start io_uring. Exercise the real guard transitions without
     # parking a task. The native suite covers wakeups and cancellation.
-    - name: Check lock guards with Stacked Borrows and Tree Borrows
+    - name: Check lock guards and io_uring storage with Stacked Borrows and Tree Borrows
       run: |
         for model in '' -Zmiri-tree-borrows; do
-          MIRIFLAGS="-Zmiri-strict-provenance $model" cargo +nightly-2026-10-27 miri test --locked -p kimojio --no-default-features --lib -- lock_aliasing
+          export MIRIFLAGS="-Zmiri-strict-provenance $model"
+          cargo +nightly-2026-10-27 miri test --locked -p kimojio --no-default-features --lib -- lock_aliasing
+          cargo +nightly-2026-10-27 miri test --locked -p kimojio-uring --lib -- uring_aliasing
         done
 
   build:

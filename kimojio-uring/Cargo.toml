@@ -1,0 +1,22 @@
+[package]
+name = "kimojio-uring"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Single-threaded Linux file and socket I/O with owned buffers and completion callbacks"
+exclude = ["/TODO.md", "/decisions.tsv"]
+
+[dependencies]
+libc.workspace = true
+rustix = { workspace = true, features = ["net", "pipe"] }
+thiserror.workspace = true
+zerocopy.workspace = true
+
+[target.'cfg(any(target_arch = "x86_64", target_arch = "aarch64"))'.dependencies]
+linux-syscall = "1.2"
+
+[features]
+# Expose the unsafe queue interface for direct kernel submissions.
+raw = []
