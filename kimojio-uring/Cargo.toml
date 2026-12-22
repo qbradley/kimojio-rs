@@ -21,5 +21,25 @@ linux-syscall = "1.2"
 # Expose the unsafe queue interface for direct kernel submissions.
 raw = []
 
+[[bench]]
+name = "files"
+harness = false
+
+[[bench]]
+name = "gather"
+harness = false
+
+[[bench]]
+name = "links"
+harness = false
+
+[[bench]]
+name = "overhead"
+harness = false
+
+[[bench]]
+name = "retention"
+harness = false
+
 [dev-dependencies]
 tokio = { version = "1", features = ["rt", "sync"] }

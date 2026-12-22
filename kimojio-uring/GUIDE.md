@@ -124,3 +124,41 @@ Reuse can avoid per-operation allocation after warm-up. The driver still
 allocates when it grows tables or prepares certain requests. Registration
 consumes limited kernel resources. The [README](README.md) lists kernel
 requirements for each receive mode.
+
+## Run the benchmarks
+
+Run `cargo bench -p kimojio-uring --bench NAME` with the default workload
+or append `--` followed by the sample arguments. Each file in `benches/`
+describes its inputs and output.
+
+| Name | Sample arguments | What to compare |
+| --- | --- | --- |
+| [`files`](benches/files.rs) | `hot 32 100` | Descriptor tracking with shared, separate or registered files. |
+| [`gather`](benches/gather.rs) | `send local gather 4096 128` | TCP sends from one buffer or several. Compare sender CPU and elapsed time. |
+| [`links`](benches/links.rs) | `linked 32 100` | A write followed by an attribute lookup. Replace `linked` with `callback` to submit from the completion handler. |
+| [`overhead`](benches/overhead.rs) | `time nop driver 32 100` | Driver versus raw submissions. Use `count nop` for instruction and allocation counts. |
+| [`retention`](benches/retention.rs) | None | Memory held by short reads in three receive modes. Use Linux 6.18 or later. |
+
+For performance comparisons, use a release build, pin the issuer to the
+same CPU and alternate runs with the same payload, depth and allocator.
+Check completed bytes and `statistics()` first. Report elapsed time,
+issuer CPU, worker CPU, allocations and retained memory separately.
+
+Use a real network to evaluate zero-copy sends. Loopback can verify
+delivery even when Linux copies every buffer.
+
+### Measure driver overhead
+
+The `overhead` benchmark compares driver operations
+with handwritten `io_uring` code where a raw baseline is available.
+
+```sh
+cargo bench -p kimojio-uring --bench overhead -- count nop read
+cargo bench -p kimojio-uring --bench overhead -- time read driver 32 10000
+cargo bench -p kimojio-uring --bench overhead -- time read raw 32 10000
+```
+
+The `count` mode uses batches of 1 and 32 to separate the fixed cost of a
+turn from the cost of another operation. It counts user-mode instructions
+and allocations, not kernel work or cache stalls. The raw timer cases do
+less work than the driver, so they give a lower bound.

@@ -10,7 +10,7 @@ You control batching and scheduling without tying your code to an async
 runtime. One handler can process completions without a future, waker or
 heap allocation per request.
 
-See `GUIDE.md` for detailed usage.
+See `GUIDE.md` for detailed usage and reproducible performance benchmarks.
 See `DESIGN.md` for the design rationale.
 
 ## Read with a receipt
