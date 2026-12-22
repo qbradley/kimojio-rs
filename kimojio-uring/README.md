@@ -147,6 +147,8 @@ Run `cargo run -p kimojio-uring --example NAME` from the workspace or crate dire
 | --- | --- |
 | `driver` | Bound the number of callbacks before running ready tasks. |
 | `tcp_send` | Handle short writes and wait for the kernel to release the buffer. |
+| `echo` | Retry a full submission queue inside a callback or after dispatch. |
+| `nvme` | Read and compare a fixture, then send it over TCP. Follow the QEMU setup in `examples/nvme.rs` and run only in a disposable guest. |
 
 ## How does it compare with other safe I/O crates?
 
