@@ -194,6 +194,7 @@ impl<T: Linkable<Ids = Id>> Request<T> {
     /// Ask Linux to cancel this operation after it arms the timer. Only the
     /// operation delivers a callback. Timeout cancellation reports
     /// [`crate::OperationError::TimedOut`]; a racing transfer keeps its actual byte count.
+    /// [`splice`] rejects both timer forms with [`InvalidRequest::UnsupportedTimeout`].
     ///
     /// ```compile_fail
     /// use kimojio_uring::{op, File, Buffer};
@@ -236,7 +237,7 @@ impl<T: Linkable<Ids = Id>> Plan for Timed<T> {
             Limit::Absolute(deadline) => entries.deadline(deadline),
         };
         let (time, flags) = limit.ok_or(InvalidRequest::TimeoutTooLong)?;
-        entries.write_timer(at + 1, time, flags);
+        entries.write_timer(at + 1, time, flags)?;
         Ok(())
     }
 
@@ -280,7 +281,9 @@ impl Ring {
 impl<S: BorrowMut<RingState>> Ring<S> {
     /// Stage a description without entering the kernel. A local error
     /// returns all owners and generates no callback. Linked requests must
-    /// fit together. Admission is atomic, execution is not. If Linux takes
+    /// fit together. `Full` is temporary. `Invalid(BatchTooLarge)` means
+    /// even an empty ring cannot fit the request. Admission is atomic,
+    /// execution is not. If Linux takes
     /// only a prefix, detached successors complete with [`crate::OperationError::Canceled`].
     #[inline(always)]
     #[expect(unsafe_code, reason = "commit the sealed plan's prepared SQEs")]
@@ -296,11 +299,14 @@ impl<S: BorrowMut<RingState>> Ring<S> {
         let mut entries = Reservation::new(state, T::COUNT);
         if !entries.fits() {
             // Validate against scratch only on the refusal path.
-            let error = request.0.prepare(&mut entries, 0).err();
-            return Err((
-                error.unwrap_or(SubmitError::Full),
-                ManuallyDrop::into_inner(request),
-            ));
+            let error = request.0.prepare(&mut entries, 0).err().unwrap_or_else(|| {
+                if T::COUNT > state.queue.submission_entries() {
+                    InvalidRequest::BatchTooLarge.into()
+                } else {
+                    SubmitError::Full
+                }
+            });
+            return Err((error, ManuallyDrop::into_inner(request)));
         }
         if let Err(error) = request.0.prepare(&mut entries, 0) {
             return Err((error, ManuallyDrop::into_inner(request)));

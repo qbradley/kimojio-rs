@@ -54,6 +54,47 @@ fn assert_eof(mut stream: TcpStream) {
 }
 
 #[test]
+fn splice_rejects_both_timer_forms_but_still_links() {
+    use kimojio_uring::op;
+    let mut ring = Ring::new(4).unwrap();
+    let (reader, writer) = rustix::pipe::pipe().unwrap();
+    let input = ring.attach(reader);
+    let output = ring.attach(
+        std::fs::File::options()
+            .write(true)
+            .open("/dev/null")
+            .unwrap()
+            .into(),
+    );
+    let splice = || {
+        op::splice(
+            input,
+            None,
+            output,
+            None,
+            1,
+            rustix::pipe::SpliceFlags::empty(),
+        )
+    };
+    for request in [
+        splice().timeout(Duration::from_millis(1)),
+        splice().deadline(Instant::now()),
+    ] {
+        let (error, _) = ring.submit(request).unwrap_err();
+        assert_eq!(
+            error,
+            SubmitError::Invalid(InvalidRequest::UnsupportedTimeout)
+        );
+        assert_eq!(ring.pending(), 0);
+    }
+    rustix::io::write(&writer, b"x").unwrap();
+    ring.submit(splice().link(op::nop())).unwrap();
+    while !ring.is_idle() {
+        ring.wait(&mut ()).unwrap();
+    }
+}
+
+#[test]
 fn linked_connect_send_and_shutdown_deliver_data_before_eof() {
     use kimojio_uring::{Buffer, op};
     let mut ring = Ring::new(4).unwrap();

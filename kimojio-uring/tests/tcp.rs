@@ -132,7 +132,7 @@ fn timed_receive_needs_two_entries_before_taking_the_buffer() {
     let ptr = buffer.as_ptr();
     let request = kimojio_uring::op::recv_append(file, buffer).timeout(Duration::ZERO);
     let (error, returned) = ring.submit(request).unwrap_err();
-    assert_eq!(error, SubmitError::Full);
+    assert_eq!(error, SubmitError::Invalid(InvalidRequest::BatchTooLarge));
     assert_eq!(returned.0.request.0.buffer.as_ref().as_ptr(), ptr);
     assert!(ring.is_idle());
     ring.nop().unwrap();

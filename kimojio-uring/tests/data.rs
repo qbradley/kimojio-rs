@@ -132,6 +132,20 @@ fn write_then_attribute_returns_both_results_and_appends_only_initialized_bytes(
 }
 
 #[test]
+fn oversized_chain_is_not_temporary_pressure() {
+    use kimojio_uring::op;
+    let mut ring = Ring::new(1).unwrap();
+    let file = ring.attach(memory_file().into());
+    let chain = op::nop().link(op::write(file, Buffer::Owned(vec![42])));
+    let (error, chain) = ring.submit(chain).unwrap_err();
+    assert_eq!(error, SubmitError::Invalid(InvalidRequest::BatchTooLarge));
+    assert_eq!(ring.pending(), 0);
+    let (_, write) = chain.split();
+    ring.submit(write).unwrap();
+    assert_eq!(drain(&mut ring).writes[0].1, Ok(1));
+}
+
+#[test]
 fn links_reject_the_whole_chain_and_preserve_every_owner() {
     use kimojio_uring::op;
     let mut ring = Ring::new(2).unwrap();

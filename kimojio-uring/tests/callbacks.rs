@@ -135,6 +135,52 @@ fn mixed_chain_preserves_owners_on_full_and_retries_atomically() {
 }
 
 #[test]
+fn linked_receive_honors_early_cancel_and_close() {
+    use kimojio_uring::{BufferMut, CancelStatus, op};
+    #[derive(Default)]
+    struct Results(Vec<(Id, Result<usize, OperationError>)>);
+    impl Handler for Results {
+        fn received_buffer(
+            &mut self,
+            _: &mut Submitter<'_>,
+            id: Id,
+            result: Result<usize, OperationError>,
+            _: BufferMut,
+            _: bool,
+        ) {
+            self.0.push((id, result));
+        }
+    }
+    for close in [false, true] {
+        let mut ring = Ring::new(4).unwrap();
+        let (a, mut writer) = UnixStream::pair().unwrap();
+        let (b, _peer) = UnixStream::pair().unwrap();
+        let a = ring.attach(a.into());
+        let b = ring.attach(b.into());
+        let (first, (_, last)) = ring
+            .submit(
+                op::recv_append(a, Vec::with_capacity(1))
+                    .link(op::nop().hard_link(op::recv_append(b, Vec::with_capacity(1)))),
+            )
+            .unwrap();
+        if close {
+            ring.close(b).unwrap();
+        } else {
+            assert_eq!(ring.cancel(last), Ok(CancelStatus::Requested));
+            assert_eq!(ring.cancel(last), Ok(CancelStatus::Requested));
+        }
+        let mut results = Results::default();
+        ring.poll(&mut results).unwrap();
+        writer.write_all(b"x").unwrap();
+        drain(&mut ring, &mut results);
+        assert_eq!(
+            results.0,
+            [(first, Ok(1)), (last, Err(OperationError::Canceled))]
+        );
+    }
+}
+
+#[test]
 fn cancellation_and_private_timer_are_not_extra_operations() {
     let mut ring = Ring::new(4).unwrap();
     let (reader, _writer) = UnixStream::pair().unwrap();

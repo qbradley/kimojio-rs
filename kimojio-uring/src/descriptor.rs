@@ -107,6 +107,8 @@ pub fn poll_fd(file: File, interest: PollFlags) -> Request<Control> {
 }
 
 /// Transfer up to `len` bytes. At least one endpoint must be a pipe.
+/// Linux can block a worker before arming a linked timer. Submission
+/// rejects `timeout` and `deadline` on splice, but ordinary links work.
 pub fn splice(
     input: File,
     input_offset: Option<u64>,

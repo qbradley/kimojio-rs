@@ -247,7 +247,7 @@ pub enum SubmitError {
 /// Whether the ring could request cancellation, not how the operation ended.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum CancelStatus {
-    /// Cancellation was staged or had already been requested.
+    /// Cancellation was requested. A linked successor must first become runnable.
     Requested,
     /// No cancelable operation matches this ID on this ring. A release or
     /// timer notification may still be pending.
@@ -269,6 +269,8 @@ impl From<QueueFull> for SubmitError {
 pub enum InvalidRequest {
     #[error("this operation cannot be linked or timed")]
     NotLinkable,
+    #[error("Linux cannot reliably time out this operation")]
+    UnsupportedTimeout,
     #[error("timeout exceeds the kernel timespec range")]
     TimeoutTooLong,
     #[error("request exceeds the ring's submission capacity")]
@@ -332,6 +334,9 @@ impl OperationKey {
     /// Marks the result of a request's private timer. The slot table stays
     /// below this index, so looking up the slot also detects a timer.
     const TIMER: u64 = 1 << 31;
+    // The sign bit is never set on a live generation. Use the timer bit too
+    // so private completions and pending teardown skip the operation slot.
+    const LINK_CANCEL: u64 = Self::TIMER | (1 << 63);
     /// The low word indexes the slot. The high word changes on reuse.
     fn index(self) -> usize {
         self.0 as u32 as usize
@@ -768,11 +773,18 @@ struct Slot {
     // therefore enough to know that an operation is outstanding.
     key: OperationKey,
     timer: Timer,
-    cancel_requested: bool,
+    cancel: Cancel,
     // Owns nothing while the slot is vacant.
     op: Operation,
     // A vacant slot only uses `next`, to name the next vacant one.
     links: Links,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Cancel {
+    Available,
+    Linked,
+    Requested,
 }
 
 impl Slot {
@@ -886,6 +898,7 @@ impl Builder {
             queue,
             files,
             pending_cancels: Vec::new(),
+            predecessors: Vec::new(),
             storage: Resources::default(),
             fixed_pool: None,
             slots: Vec::new(),
@@ -923,6 +936,8 @@ pub struct RingState {
     files: Files,
     // Each request, and where to report that Linux could not cancel it.
     pending_cancels: Vec<(OperationKey, u64)>,
+    // Only chains need this side table. Keep ordinary operation slots at 64 bytes.
+    predecessors: Vec<OperationKey>,
     storage: Resources,
     // Field order closes the queue before unmapping its registered buffers.
     fixed_pool: Option<FixedPool>,
@@ -968,7 +983,12 @@ impl Ring {
     /// Check for staged submissions, runnable cancellations or kernel task
     /// work. A false result does not mean the completion queue is empty.
     pub fn needs_enter(&self) -> bool {
-        !self.0.pending_cancels.is_empty() || self.0.queue.needs_enter()
+        self.0.queue.needs_enter()
+            || self
+                .0
+                .pending_cancels
+                .iter()
+                .any(|&(key, tag)| !self.0.blocked_cancel(key, tag))
     }
 
     /// Submit and optionally wait without running callbacks.
@@ -1119,11 +1139,7 @@ impl<S: std::borrow::BorrowMut<RingState>> Ring<S> {
             let slot = &mut state.slots[index as usize];
             index = slot.links_for(file.index).next;
             let key = slot.key;
-            if state.queue.full() {
-                state.pending_cancels.push((key, 0));
-            } else {
-                state.push_cancel(key, 0);
-            }
+            state.request_cancel(key);
         }
         Ok(())
     }
@@ -1403,7 +1419,7 @@ impl RingState {
         let operation = request.into_operation(submission, &mut self.storage);
         // A vacant slot owns nothing. Skip its destructor.
         std::mem::forget(std::mem::replace(&mut slot.op, operation));
-        slot.cancel_requested = false;
+        slot.cancel = Cancel::Available;
         slot.timer = Timer::None;
         let key = slot.key;
         self.free = slot.links.next;
@@ -1459,7 +1475,7 @@ impl RingState {
         );
         self.slots.push(Slot {
             key: OperationKey(OperationKey::GENERATION | index as u64),
-            cancel_requested: false,
+            cancel: Cancel::Available,
             timer: Timer::None,
             op: Operation::Vacant,
             links: Links::NONE,
@@ -1482,19 +1498,53 @@ impl<S: std::borrow::BorrowMut<RingState>> Ring<S> {
         {
             return Ok(CancelStatus::TooLate);
         }
-        if slot.cancel_requested {
-            return Ok(CancelStatus::Requested);
-        }
-        if state.queue.full() {
+        if slot.cancel == Cancel::Available && state.queue.full() {
             return Err(QueueFull);
         }
-        state.slots[id.index()].cancel_requested = true;
-        state.push_cancel(id.key, 0);
+        state.request_cancel(id.key);
         Ok(CancelStatus::Requested)
     }
 }
 
 impl RingState {
+    fn request_cancel(&mut self, key: OperationKey) {
+        let slot = &mut self.slots[key.index()];
+        match std::mem::replace(&mut slot.cancel, Cancel::Requested) {
+            Cancel::Requested => return,
+            Cancel::Available => {}
+            Cancel::Linked => {
+                self.pending_cancels
+                    .push((key, key.0 | OperationKey::LINK_CANCEL));
+                return;
+            }
+        };
+        if self.queue.full() {
+            self.pending_cancels.push((key, 0));
+        } else {
+            self.push_cancel(key, 0);
+        }
+    }
+
+    // Linux cannot find a successor by user_data while its predecessor owns it.
+    fn blocked_cancel(&self, key: OperationKey, tag: u64) -> bool {
+        if tag & OperationKey::LINK_CANCEL != OperationKey::LINK_CANCEL
+            || self.slots[key.index()].key != key
+        {
+            return false;
+        }
+        let previous = self.predecessors[key.index()];
+        self.slots[previous.index()].key == previous
+    }
+
+    #[inline(always)]
+    fn link_successor(&mut self, predecessor: OperationKey, successor: OperationKey) {
+        if self.predecessors.len() <= successor.index() {
+            self.predecessors.resize(self.slots.len(), OperationKey(0));
+        }
+        self.predecessors[successor.index()] = predecessor;
+        self.slots[successor.index()].cancel = Cancel::Linked;
+    }
+
     /// Stage cancellation of one request, not every request on the same socket.
     /// A failure reports to `user_data`, and zero ignores it. Call only when a
     /// submission slot is available.
@@ -1623,11 +1673,19 @@ impl RingState {
     /// Make room for cancellations that did not fit during close. Waiting
     /// before submitting them could block forever on an idle socket.
     fn flush_cancels(&mut self) -> Result<(), FlushError> {
-        while !self.pending_cancels.is_empty() {
+        for i in (0..self.pending_cancels.len()).rev() {
+            let (key, user_data) = self.pending_cancels[i];
+            if self.slots[key.index()].key != key {
+                self.pending_cancels.swap_remove(i);
+                continue;
+            }
+            if self.blocked_cancel(key, user_data) {
+                continue;
+            }
             if self.queue.full() {
                 self.queue.flush()?;
             }
-            let (key, user_data) = self.pending_cancels.pop().unwrap();
+            self.pending_cancels.swap_remove(i);
             self.push_cancel(key, user_data);
         }
         Ok(())
@@ -1653,11 +1711,7 @@ impl RingState {
         let index = key.index();
         let slots = self.slots.as_mut_slice();
         let Some(slot) = slots.get_mut(index) else {
-            // Most requests finish before their timer and leave it nothing to do.
-            let key = OperationKey(key.0 & !OperationKey::TIMER);
-            if slots.get(key.index()).is_some_and(|slot| slot.key == key) {
-                self.timer_completed(key, cqe.result, handler, entered);
-            }
+            self.private_completed(key, cqe.result, handler, entered);
             return;
         };
         // A cancellation that came too late reports under key zero.
@@ -1993,18 +2047,32 @@ impl RingState {
         request.finish_recv(&mut Ring(self), handler, id, outcome.result());
     }
 
-    /// Record why the private timer of this request ended. The request can
-    /// have been canceled already and wait to learn this.
+    /// Match private timers and failed linked cancellations to a live generation.
     #[cold]
     #[inline(never)]
-    fn timer_completed(
+    fn private_completed(
         &mut self,
         key: OperationKey,
         res: i32,
         handler: &mut impl Handler,
         entered: &mut Result<(), RingError>,
     ) {
-        let slot = linked_slot(&mut self.slots, key.index() as u32);
+        let tag = key.0;
+        let key = OperationKey(tag & !OperationKey::LINK_CANCEL);
+        let Some(slot) = self
+            .slots
+            .get_mut(key.index())
+            .filter(|slot| slot.key == key)
+        else {
+            return;
+        };
+        if tag & OperationKey::LINK_CANCEL == OperationKey::LINK_CANCEL {
+            // The predecessor CQE can precede task work that starts its successor.
+            if res == -Errno::NOENT.raw_os_error() {
+                self.pending_cancels.push((key, tag));
+            }
+            return;
+        }
         let waiting = slot.timer == Timer::AwaitingCause;
         let failed = [Errno::ALREADY, Errno::NOENT].map(|e| -e.raw_os_error());
         if !waiting && failed.contains(&res) {

@@ -51,6 +51,35 @@ impl Drop for TestDir {
 }
 
 #[test]
+fn drop_reclaims_an_undispatched_open() {
+    let mut ring = Ring::new(2).unwrap();
+    let path = std::env::temp_dir().join(format!(
+        "uring-drop-{}-{:?}",
+        std::process::id(),
+        std::thread::current().id()
+    ));
+    fs::create_dir(&path).unwrap();
+    let _dir = TestDir(path.to_str().unwrap().to_owned());
+    let path = path.canonicalize().unwrap();
+    let is_open = || {
+        fs::read_dir("/proc/self/fd")
+            .unwrap()
+            .flatten()
+            .any(|entry| fs::read_link(entry.path()).is_ok_and(|target| target == path))
+    };
+    ring.open(
+        CString::new(path.as_os_str().as_encoded_bytes()).unwrap(),
+        OFlags::RDONLY,
+        Mode::empty(),
+    )
+    .unwrap();
+    ring.enter(kimojio_uring::Wait::One).unwrap();
+    assert!(is_open());
+    drop(ring);
+    assert!(!is_open());
+}
+
+#[test]
 fn paths_and_metadata_across_directories() {
     let mut ring = Ring::new(8).unwrap();
     let now = SystemTime::now()

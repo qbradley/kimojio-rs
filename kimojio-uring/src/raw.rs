@@ -353,7 +353,13 @@ impl<'a> Reservation<'a> {
         assert!(self.fits);
         let slot = self.entries.get(at);
         slot.entry.flags |= next;
-        self.state.admit(request, slot)
+        let id = self.state.admit(request, slot);
+        if at != 0 {
+            let previous = self.entries.get(at - 1).entry.user_data;
+            self.state
+                .link_successor(crate::OperationKey(previous.u64_()), id.key);
+        }
+        id
     }
 
     #[inline(always)]
@@ -366,7 +372,16 @@ impl<'a> Reservation<'a> {
     }
 
     #[inline]
-    pub(super) fn write_timer(&mut self, index: u32, time: Timespec, flags: IoringTimeoutFlags) {
+    pub(super) fn write_timer(
+        &mut self,
+        index: u32,
+        time: Timespec,
+        flags: IoringTimeoutFlags,
+    ) -> Result<(), crate::InvalidRequest> {
+        // A blocking splice can occupy the worker before Linux arms the timer.
+        if self.entries.get(index - 1).entry.opcode == IoringOp::Splice {
+            return Err(crate::InvalidRequest::UnsupportedTimeout);
+        }
         let slot = self.entries.get(index);
         slot.extension[..8].copy_from_slice(&time.tv_sec.to_ne_bytes());
         slot.extension[8..16].copy_from_slice(&time.tv_nsec.to_ne_bytes());
@@ -377,6 +392,7 @@ impl<'a> Reservation<'a> {
         };
         slot.entry.len.len = 1;
         slot.entry.op_flags.timeout_flags = flags;
+        Ok(())
     }
 
     #[inline]
@@ -913,7 +929,7 @@ impl Queue {
 
     /// Wait for one completion. Fall back to polling if the deadline passed
     /// before submission so staged work still reaches Linux.
-    #[inline(never)]
+    #[inline(always)]
     fn enter_until(&mut self, pending: u32, deadline: Instant) -> Result<Option<Wait>, EnterError> {
         let absolute = if self.absolute_timer.is_empty() {
             None
