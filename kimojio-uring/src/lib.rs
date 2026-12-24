@@ -2,6 +2,7 @@
 // Licensed under the MIT License.
 
 #![deny(unsafe_code)]
+#![doc = include_str!("../README.md")]
 
 //! # Ring and resource ownership
 //!

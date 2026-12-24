@@ -8,6 +8,8 @@
 //! read leaves the rest of the buffer intact. Requests retain a clone of the
 //! [`SharedFd`] without duplicating the underlying descriptor. [`open`],
 //! [`socket`] and [`accept`] return close-on-exec descriptors.
+//!
+//! See the [first read example](crate#read-with-a-receipt).
 
 #[expect(unsafe_code, reason = "kernel access contracts for owned buffers")]
 mod buffer;

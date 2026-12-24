@@ -20,3 +20,6 @@ linux-syscall = "1.2"
 [features]
 # Expose the unsafe queue interface for direct kernel submissions.
 raw = []
+
+[dev-dependencies]
+tokio = { version = "1", features = ["rt", "sync"] }
