@@ -1,14 +1,17 @@
 // Copyright (c) Microsoft Corporation.
 // Licensed under the MIT License.
 
+#[path = "fixed_core.rs"]
+mod core;
+
+use self::core::{FixedPoolState, LeaseCore};
 use crate::{Buffer, InvalidRequest, Mapping, Ring, RingError, RingId, RingState, SubmitError};
 use rustix::io_uring::{IoringRegisterOp, io_uring_register, iovec};
 use std::{
     cell::{Cell, RefCell},
-    mem::MaybeUninit,
-    ops::Range,
+    mem::{self, MaybeUninit},
+    ptr,
     rc::Rc,
-    slice,
 };
 
 /// One ring's table of registered buffers. Multiple leases can occupy disjoint
@@ -18,171 +21,49 @@ pub struct FixedPool(Rc<Table>);
 
 impl std::fmt::Debug for FixedPool {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let state = self.0.state.borrow();
         f.debug_struct("FixedPool")
-            .field("count", &self.0.free.len())
-            .field("size", &self.0.size)
+            .field("count", &state.core.entry_count())
+            .field("size", &state.core.size)
             .finish_non_exhaustive()
     }
 }
 
 struct Table {
     ring: RingId,
-    mapping: Mapping,
+    _mapping: Mapping,
     size: usize,
-    free: Box<[Entry]>,
+    // Verified sub-allocator, intrusive whole/partial free lists, and (under Verus)
+    // linear PointsToRaw memory permission for the registered mapping.
+    state: RefCell<FixedPoolState>,
     // Keep the most recently returned range and record together until a
     // different size or another return requires coalescing it with the entry.
     idle: Cell<Option<Rc<Lease>>>,
     spare: RefCell<Vec<Rc<Lease>>>,
-    // Whole entries are a stack; partial entries can leave in any order.
-    // Entries with no spare bytes belong to neither list.
-    whole: Cell<u16>,
-    partial: Cell<u16>,
-}
-
-// A count is at most u16::MAX, so this is never an entry index.
-const END: u16 = u16::MAX;
-
-struct Entry {
-    // Only holes below the unused tail need separate ranges.
-    tail: Cell<usize>,
-    last_hole_end: Cell<usize>,
-    holes: RefCell<Vec<Range<usize>>>,
-    next: Cell<u16>,
-    prev: Cell<u16>,
-}
-
-impl Entry {
-    fn reserve(&self, len: usize, size: usize) -> Option<usize> {
-        if self.last_hole_end.get() != 0
-            && let Some(start) = self.reserve_hole(len)
-        {
-            return Some(start);
-        }
-        let tail = self.tail.get();
-        if len > size - tail {
-            return None;
-        }
-        self.tail.set(tail + len);
-        Some(tail)
-    }
-
-    fn exhausted(&self, size: usize) -> bool {
-        self.tail.get() == size && self.last_hole_end.get() == 0
-    }
-
-    fn reserve_hole(&self, len: usize) -> Option<usize> {
-        let mut holes = self.holes.borrow_mut();
-        let i = holes.iter().position(|r| r.len() >= len)?;
-        let start = holes[i].start;
-        holes[i].start += len;
-        if holes[i].is_empty() {
-            holes.remove(i);
-            self.last_hole_end.set(holes.last().map_or(0, |h| h.end));
-        }
-        Some(start)
-    }
-
-    fn release(&self, mut range: Range<usize>) {
-        if range.end == self.tail.get() {
-            if range.start != 0 && range.start == self.last_hole_end.get() {
-                let mut holes = self.holes.borrow_mut();
-                range.start = holes.pop().unwrap().start;
-                self.last_hole_end.set(holes.last().map_or(0, |h| h.end));
-            }
-            self.tail.set(range.start);
-        } else {
-            let mut holes = self.holes.borrow_mut();
-            let i = holes.partition_point(|h| h.start < range.start);
-            if i < holes.len() && holes[i].start == range.end {
-                range.end = holes.remove(i).end;
-            }
-            if i > 0 && holes[i - 1].end == range.start {
-                holes[i - 1].end = range.end;
-            } else {
-                holes.insert(i, range);
-            }
-            self.last_hole_end.set(holes.last().unwrap().end);
-        }
-    }
 }
 
 impl Table {
-    fn unlink_partial(&self, entry: &Entry) {
-        let next = entry.next.get();
-        let prev = entry.prev.get();
-        if prev == END {
-            self.partial.set(next);
-        } else {
-            self.free[usize::from(prev)].next.set(next);
-        }
-        if next != END {
-            self.free[usize::from(next)].prev.set(prev);
-        }
-    }
-
-    fn add_partial(&self, entry: &Entry, id: u16) {
-        let next = self.partial.replace(id);
-        entry.next.set(next);
-        entry.prev.set(END);
-        if next != END {
-            self.free[usize::from(next)].prev.set(id);
-        }
-    }
-
-    fn mark_ready(&self, entry: &Entry, id: u16, exhausted: bool, whole: bool) {
-        if whole {
-            if !exhausted {
-                self.unlink_partial(entry);
-            }
-            entry.next.set(self.whole.replace(id));
-        } else if exhausted {
-            self.add_partial(entry, id);
-        }
-    }
-
-    fn reserve(&self, len: usize) -> Option<(u16, usize)> {
-        if len != self.size {
-            let mut id = self.partial.get();
-            while id != END {
-                let entry = &self.free[usize::from(id)];
-                if let Some(start) = entry.reserve(len, self.size) {
-                    if entry.exhausted(self.size) {
-                        self.unlink_partial(entry);
-                    }
-                    return Some((id, start));
-                }
-                id = entry.next.get();
-            }
-        }
-        let id = self.whole.get();
-        if id == END {
-            return None;
-        }
-        let entry = &self.free[usize::from(id)];
-        self.whole.set(entry.next.get());
-        entry.tail.set(len);
-        if len != self.size {
-            self.add_partial(entry, id);
-        }
-        Some((id, 0))
+    #[inline(never)]
+    fn merge_range(&self, record: &mut Rc<Lease>) {
+        // Placeholder never observed again: caller either overwrites the record
+        // in reserve_record or parks it in `spare` until reuse.
+        let placeholder = LeaseCore {
+            ptr: ptr::null_mut(),
+            index: 0,
+            start: 0,
+            len: 0,
+            initialized: 0,
+        };
+        let lease_core = mem::replace(&mut Rc::get_mut(record).unwrap().core, placeholder);
+        self.state.borrow_mut().release_lease(lease_core);
     }
 
     #[inline(never)]
-    fn merge_range(&self, record: &Lease) {
-        let index = record.index;
-        let entry = &self.free[usize::from(index)];
-        let exhausted = entry.exhausted(self.size);
-        entry.release(record.start..record.start + record.len);
-        self.mark_ready(entry, index, exhausted, entry.tail.get() == 0);
-    }
-
-    #[inline(never)]
-    fn reserve_record(&self, len: usize, idle: Option<Rc<Lease>>) -> Option<Rc<Lease>> {
-        if let Some(record) = &idle {
+    fn reserve_record(&self, len: usize, mut idle: Option<Rc<Lease>>) -> Option<Rc<Lease>> {
+        if let Some(record) = &mut idle {
             self.merge_range(record);
         }
-        let Some((index, start)) = self.reserve(len) else {
+        let Some(core) = self.state.borrow_mut().acquire_lease(len) else {
             if let Some(record) = idle {
                 self.spare.borrow_mut().push(record);
             }
@@ -191,14 +72,7 @@ impl Table {
         let lease = Lease {
             pool: Cell::new(None),
             ring: self.ring,
-            ptr: self
-                .mapping
-                .as_ptr()
-                .wrapping_add(usize::from(index) * self.size + start),
-            index,
-            start,
-            len,
-            initialized: Cell::new(0),
+            core,
         };
         Some(
             if let Some(mut record) = idle.or_else(|| self.spare.borrow_mut().pop()) {
@@ -227,26 +101,16 @@ impl<S: std::borrow::BorrowMut<RingState>> Ring<S> {
             .checked_mul(count.into())
             .filter(|&n| n <= isize::MAX as usize)
             .ok_or(RingError::PoolTooLarge)?;
-        let free = (0..count)
-            .map(|id| Entry {
-                tail: Cell::new(0),
-                last_hole_end: Cell::new(0),
-                holes: RefCell::default(),
-                next: Cell::new(if id + 1 == count { END } else { id + 1 }),
-                prev: Cell::new(END),
-            })
-            .collect();
         let mapping = Mapping::new(len)?;
         let base = mapping.as_ptr();
+        let pool_state = FixedPoolState::new(base, count, size);
         let pool = FixedPool(Rc::new(Table {
             ring: state.identity,
-            mapping,
+            _mapping: mapping,
             size,
-            free,
+            state: RefCell::new(pool_state),
             idle: Cell::new(None),
             spare: RefCell::default(),
-            whole: Cell::new(0),
-            partial: Cell::new(END),
         }));
         let iov: Vec<_> = (0..usize::from(count))
             .map(|index| iovec {
@@ -273,13 +137,10 @@ impl FixedPool {
     /// Lease initialized storage for overwriting reads and zero-copy sends.
     /// Clear reused bytes before exposing them to a new owner.
     pub fn acquire_initialized(&self, len: usize) -> Option<FixedChunkMut> {
-        let BufferMut::Fixed(chunk) = self.acquire(len)? else {
+        let BufferMut::Fixed(mut chunk) = self.acquire(len)? else {
             unreachable!()
         };
-        let FixedChunkMut(FixedChunk(lease)) = &chunk;
-        // SAFETY: This lease owns exactly len writable bytes.
-        unsafe { lease.ptr.write_bytes(0, len) };
-        lease.initialized.set(len);
+        Rc::get_mut(&mut chunk.0.0).unwrap().core.zero_fill();
         Some(chunk)
     }
 
@@ -291,11 +152,13 @@ impl FixedPool {
             return None;
         }
         let record = match self.0.idle.take() {
-            Some(record) if record.len == len => record,
+            Some(mut record) if record.core.len == len => {
+                Rc::get_mut(&mut record).unwrap().core.reset_empty();
+                record
+            }
             other => self.0.reserve_record(len, other)?,
         };
         record.pool.set(Some(self.clone()));
-        record.initialized.set(0);
         Some(BufferMut::Fixed(FixedChunkMut(FixedChunk(record))))
     }
 }
@@ -311,9 +174,12 @@ pub struct FixedChunk(Rc<Lease>);
 impl std::fmt::Debug for FixedChunk {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("FixedChunk")
-            .field("index", &self.0.index)
-            .field("range", &(self.0.start..self.0.start + self.0.len))
-            .field("initialized", &self.0.initialized.get())
+            .field("index", &self.0.core.index)
+            .field(
+                "range",
+                &(self.0.core.start..self.0.core.start + self.0.core.len),
+            )
+            .field("initialized", &self.0.core.initialized)
             .finish()
     }
 }
@@ -322,17 +188,13 @@ struct Lease {
     // Cleared before the table takes ownership of an idle record.
     pool: Cell<Option<FixedPool>>,
     ring: RingId,
-    ptr: *mut u8,
-    index: u16,
-    start: usize,
-    len: usize,
-    initialized: Cell<usize>,
+    core: LeaseCore,
 }
 
 impl Lease {
     fn fixed_index(&self, ring: RingId) -> Result<Option<u16>, SubmitError> {
         if ring == self.ring {
-            Ok(Some(self.index))
+            Ok(Some(self.core.index))
         } else {
             Err(SubmitError::Invalid(InvalidRequest::ForeignBuffer))
         }
@@ -361,7 +223,7 @@ unsafe impl crate::receipt::IoBuf for FixedChunkMut {
         let Self(FixedChunk(lease)) = self;
         Some(Registration {
             ring: lease.ring,
-            index: lease.index,
+            index: lease.core.index,
         })
     }
 }
@@ -370,8 +232,7 @@ unsafe impl crate::receipt::IoBuf for FixedChunkMut {
 unsafe impl crate::receipt::IoBufMut for FixedChunkMut {
     fn as_bytes_mut(&mut self) -> &mut [u8] {
         let Self(FixedChunk(lease)) = self;
-        // SAFETY: The initialized prefix is exclusive for the duration of the borrow.
-        unsafe { slice::from_raw_parts_mut(lease.ptr, lease.initialized.get()) }
+        Rc::get_mut(lease).unwrap().core.as_slice_mut()
     }
 }
 
@@ -380,8 +241,8 @@ impl Drop for FixedChunk {
     fn drop(&mut self) {
         if Rc::strong_count(&self.0) == 1 {
             let pool = self.0.pool.take().unwrap();
-            if let Some(spare) = pool.0.idle.replace(Some(self.0.clone())) {
-                pool.0.merge_range(&spare);
+            if let Some(mut spare) = pool.0.idle.replace(Some(self.0.clone())) {
+                pool.0.merge_range(&mut spare);
                 pool.0.spare.borrow_mut().push(spare);
             }
         }
@@ -390,10 +251,7 @@ impl Drop for FixedChunk {
 
 impl AsRef<[u8]> for FixedChunk {
     fn as_ref(&self) -> &[u8] {
-        let lease = &self.0;
-        // SAFETY: This record retains its range; only advance_mut extends
-        // its initialized prefix, and only before sharing it.
-        unsafe { slice::from_raw_parts(lease.ptr, lease.initialized.get()) }
+        self.0.core.as_slice()
     }
 }
 
@@ -429,9 +287,7 @@ impl BufferMut {
         match self {
             Self::Owned(bytes) => bytes.spare_capacity_mut(),
             Self::Fixed(FixedChunkMut(FixedChunk(lease))) => {
-                let n = lease.initialized.get();
-                // SAFETY: &mut self uniquely owns this non-overlapping lease.
-                unsafe { slice::from_raw_parts_mut(lease.ptr.add(n).cast(), lease.len - n) }
+                Rc::get_mut(lease).unwrap().core.spare_capacity_mut()
             }
         }
     }
@@ -441,9 +297,16 @@ impl BufferMut {
     /// # Panics
     /// Panics before copying if the bytes exceed the remaining capacity.
     pub fn extend_from_slice(&mut self, bytes: &[u8]) {
-        self.spare_capacity_mut()[..bytes.len()].write_copy_of_slice(bytes);
-        // SAFETY: The copy initialized exactly this prefix of the spare bytes.
-        unsafe { self.advance_mut(bytes.len()) };
+        match self {
+            Self::Owned(_) => {
+                self.spare_capacity_mut()[..bytes.len()].write_copy_of_slice(bytes);
+                // SAFETY: The copy initialized exactly this prefix of the spare bytes.
+                unsafe { self.advance_mut(bytes.len()) };
+            }
+            Self::Fixed(FixedChunkMut(FixedChunk(lease))) => {
+                Rc::get_mut(lease).unwrap().core.extend_from_slice(bytes);
+            }
+        }
     }
 
     /// Append the first `n` spare bytes to the initialized prefix.
@@ -460,9 +323,7 @@ impl BufferMut {
                 unsafe { bytes.set_len(bytes.len() + n) };
             }
             Self::Fixed(FixedChunkMut(FixedChunk(lease))) => {
-                let init = lease.initialized.get();
-                assert!(n <= lease.len - init);
-                lease.initialized.set(init + n);
+                Rc::get_mut(lease).unwrap().core.advance_init(n);
             }
         }
     }

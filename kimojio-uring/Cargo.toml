@@ -43,3 +43,6 @@ harness = false
 
 [dev-dependencies]
 tokio = { version = "1", features = ["rt", "sync"] }
+
+[lints.rust]
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(verus_keep_ghost)'] }
